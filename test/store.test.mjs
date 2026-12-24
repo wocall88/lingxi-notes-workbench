@@ -62,13 +62,43 @@ test('settings mask the token and allow updating or clearing it', async () => {
   const { dir, store } = await tempStore()
   try {
     let masked = await store.updateSettings({ url: 'wss://host:10095/', token: 'secret-token' })
-    assert.equal(masked.token, undefined)
-    assert.equal(masked.tokenConfigured, true)
+    assert.equal(masked.services.nano.token, undefined)
+    assert.equal(masked.services.nano.tokenConfigured, true)
     const internal = await store.getAsrSettings()
     assert.equal(internal.token, 'secret-token')
+    assert.equal(internal.url, 'wss://host:10095/')
     masked = await store.updateSettings({ clearToken: true })
-    assert.equal(masked.tokenConfigured, false)
+    assert.equal(masked.services.nano.tokenConfigured, false)
     assert.equal((await store.getAsrSettings()).token, '')
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('each ASR protocol keeps its own address and token', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    const masked = await store.updateSettings({
+      protocol: '2pass',
+      services: {
+        nano: { url: 'wss://nano.example:10095/', token: 'nano-token', tlsInsecure: true },
+        '2pass': { url: 'wss://twopass.example:10096/', token: 'two-pass-token', tlsInsecure: false }
+      }
+    })
+    assert.equal(masked.protocol, '2pass')
+    assert.equal(masked.services.nano.url, 'wss://nano.example:10095/')
+    assert.equal(masked.services['2pass'].url, 'wss://twopass.example:10096/')
+    assert.equal(masked.services.nano.tokenConfigured, true)
+    assert.equal(masked.services['2pass'].tokenConfigured, true)
+    let effective = await store.getAsrSettings()
+    assert.equal(effective.url, 'wss://twopass.example:10096/')
+    assert.equal(effective.token, 'two-pass-token')
+    assert.equal(effective.tlsInsecure, false)
+    await store.updateSettings({ protocol: 'nano' })
+    effective = await store.getAsrSettings()
+    assert.equal(effective.url, 'wss://nano.example:10095/')
+    assert.equal(effective.token, 'nano-token')
+    assert.equal(effective.tlsInsecure, true)
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
   }

@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { DEFAULT_ASR_SERVICES } from './defaults.js'
 
 const DATA_VERSION = 1
 const ACTIVE_RECORDING_STATUSES = new Set([
@@ -14,15 +15,37 @@ const newId = (prefix) => `${prefix}_${randomUUID().replace(/-/g, '')}`
 export function defaultAsrSettings() {
   return {
     protocol: 'nano',
-    url: '',
-    token: '',
-    tlsInsecure: true,
+    services: {
+      nano: { ...DEFAULT_ASR_SERVICES.nano },
+      '2pass': { ...DEFAULT_ASR_SERVICES['2pass'] }
+    },
     language: 'zh',
     spkThreshold: 0.55,
     maxSpeakers: 8,
     punc: true,
     hotwords: ''
   }
+}
+
+function normalizeAsrSettings(raw = {}) {
+  const base = defaultAsrSettings()
+  const merged = { ...base, ...(raw || {}) }
+  merged.protocol = raw?.protocol === '2pass' ? '2pass' : 'nano'
+  merged.services = {
+    nano: { ...base.services.nano, ...(raw?.services?.nano || {}) },
+    '2pass': { ...base.services['2pass'], ...(raw?.services?.['2pass'] || {}) }
+  }
+  // Migrate the single-service settings shape used before 0.2.0.
+  if (typeof raw?.url === 'string' && raw.url.trim()) {
+    const target = merged.protocol === '2pass' ? '2pass' : 'nano'
+    merged.services[target].url = raw.url.trim()
+    if (typeof raw.token === 'string') merged.services[target].token = raw.token
+    if (typeof raw.tlsInsecure === 'boolean') merged.services[target].tlsInsecure = raw.tlsInsecure
+  }
+  delete merged.url
+  delete merged.token
+  delete merged.tlsInsecure
+  return merged
 }
 
 function clone(value) {
@@ -67,7 +90,8 @@ export class NoteStore {
         this.data.categories = Array.isArray(this.data.categories) ? this.data.categories : []
         this.data.notes = Array.isArray(this.data.notes) ? this.data.notes : []
         this.data.recordings = Array.isArray(this.data.recordings) ? this.data.recordings : []
-        this.settings.asr = { ...defaultAsrSettings(), ...(this.settings.asr || {}) }
+        this.settings.asr = normalizeAsrSettings(this.settings.asr || {})
+        await this.writeJson(this.settingsFile, this.settings)
         // A recording still marked active from a previous process can no longer stream;
         // keep its audio on disk and let the user re-run transcription when ready.
         let changed = false
@@ -136,13 +160,31 @@ export class NoteStore {
   }
 
   maskedSettings() {
-    const { token, ...rest } = this.settings.asr
-    return { ...rest, tokenConfigured: Boolean(token) }
+    const { services, ...rest } = this.settings.asr
+    const maskedServices = {}
+    for (const key of ['nano', '2pass']) {
+      const service = services[key] || { url: '', token: '', tlsInsecure: false }
+      maskedServices[key] = {
+        url: service.url || '',
+        tokenConfigured: Boolean(service.token),
+        tlsInsecure: Boolean(service.tlsInsecure)
+      }
+    }
+    return { ...rest, services: maskedServices }
   }
 
   async getAsrSettings() {
     await this.ensureReady()
-    return { ...this.settings.asr }
+    const settings = this.settings.asr
+    const protocol = settings.protocol === '2pass' ? '2pass' : 'nano'
+    const service = settings.services[protocol] || { url: '', token: '', tlsInsecure: false }
+    return {
+      ...settings,
+      protocol,
+      url: service.url || '',
+      token: service.token || '',
+      tlsInsecure: Boolean(service.tlsInsecure)
+    }
   }
 
   async updateSettings(patch = {}) {
@@ -151,15 +193,30 @@ export class NoteStore {
       const current = this.settings.asr
       const next = { ...current }
       if (patch.protocol === 'nano' || patch.protocol === '2pass') next.protocol = patch.protocol
-      if (typeof patch.url === 'string') next.url = asString(patch.url.trim(), 2000)
       if (typeof patch.language === 'string' && patch.language.trim()) next.language = asString(patch.language.trim(), 20)
-      if (patch.clearToken === true) next.token = ''
-      else if (typeof patch.token === 'string' && patch.token.trim()) next.token = asString(patch.token.trim(), 4000)
-      if (typeof patch.tlsInsecure === 'boolean') next.tlsInsecure = patch.tlsInsecure
       if (patch.spkThreshold !== undefined) next.spkThreshold = asNumber(patch.spkThreshold, current.spkThreshold, 0, 1)
       if (patch.maxSpeakers !== undefined) next.maxSpeakers = Math.round(asNumber(patch.maxSpeakers, current.maxSpeakers, 1, 32))
       if (typeof patch.punc === 'boolean') next.punc = patch.punc
       if (typeof patch.hotwords === 'string') next.hotwords = asString(patch.hotwords.trim(), 2000)
+      const applyService = (target, servicePatch) => {
+        if (!servicePatch || typeof servicePatch !== 'object') return
+        if (typeof servicePatch.url === 'string') target.url = asString(servicePatch.url.trim(), 2000)
+        if (servicePatch.clearToken === true) target.token = ''
+        else if (typeof servicePatch.token === 'string' && servicePatch.token.trim()) target.token = asString(servicePatch.token.trim(), 4000)
+        if (typeof servicePatch.tlsInsecure === 'boolean') target.tlsInsecure = servicePatch.tlsInsecure
+      }
+      for (const key of ['nano', '2pass']) {
+        next.services[key] = { ...(current.services[key] || {}) }
+        applyService(next.services[key], patch.services?.[key])
+      }
+      // Backward-compatible flat patch: applies to the selected protocol.
+      const selected = next.protocol === '2pass' ? '2pass' : 'nano'
+      applyService(next.services[selected], {
+        url: patch.url,
+        token: patch.token,
+        clearToken: patch.clearToken,
+        tlsInsecure: patch.tlsInsecure
+      })
       this.settings.asr = next
       await this.saveSettings()
       return this.maskedSettings()
