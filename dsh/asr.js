@@ -1,0 +1,685 @@
+import fs from 'node:fs'
+import WebSocket from 'ws'
+
+const NANO_FRAME_BYTES = 3200 // 100 ms @ 16 kHz mono s16le
+const TWO_PASS_FRAME_BYTES = 1920 // 60 ms @ 16 kHz mono s16le
+const BYTES_PER_MS = 32 // 16 samples/ms * 2 bytes
+const RETRY_DELAY_MS = 4000
+const MAX_2PASS_RETRIES = 15
+const FINALIZE_TIMEOUT_MS = 20000
+const STOP_CONNECT_TIMEOUT_MS = 15000
+const MAX_PENDING_BEFORE_STOP_BYTES = 20 * BYTES_PER_MS * 1000 // 20 s
+
+const PUNCTUATION = /[。，、；：？！,.;:?!]/
+
+export function cleanText(raw) {
+  if (typeof raw !== 'string') return ''
+  return raw
+    .replace(/<\|[^|]*\|>/g, '')
+    .replace(/[。，、；：？！,.;:?!](?=\s*[。，、；：？！,.;:?!])/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export function nanoSentences(message) {
+  if (Array.isArray(message)) return message
+  if (!message || typeof message !== 'object') return []
+  const raw = message.sentences
+  if (Array.isArray(raw)) return raw
+  if (raw && typeof raw === 'object') return Object.values(raw)
+  return []
+}
+
+function numeric(value) {
+  if (value === null || value === undefined || value === '') return undefined
+  const n = Number(value)
+  return Number.isFinite(n) ? n : undefined
+}
+
+export function parseNanoItem(item) {
+  if (typeof item === 'string') {
+    const text = cleanText(item)
+    return text ? { text } : null
+  }
+  if (!item || typeof item !== 'object') return null
+  const text = cleanText(typeof item.text === 'string' ? item.text : (typeof item.transcript === 'string' ? item.transcript : ''))
+  if (!text) return null
+  const start = numeric(item.start ?? item.start_ms ?? item.timestamp_ms)
+  const end = numeric(item.end ?? item.end_ms)
+  const spkRaw = item.spk ?? item.spk_id ?? item.speaker
+  let spk
+  if (spkRaw !== null && spkRaw !== undefined && spkRaw !== '') {
+    const n = Number(spkRaw)
+    spk = Number.isFinite(n) ? n : String(spkRaw)
+  }
+  const result = { text }
+  if (start !== undefined) result.start = start
+  if (end !== undefined) result.end = end
+  if (spk !== undefined) result.spk = spk
+  return result
+}
+
+/** Merge one 2pass offline segment into the current committed string. */
+export function mergeTwoPassOffline(committed, raw) {
+  const text = cleanText(raw)
+  if (!text) return committed
+  if (committed === text || committed.endsWith(text)) return committed
+  if (text.startsWith(committed)) return text
+  return committed + text
+}
+
+/** Join two text ranges while removing a short overlapping suffix/prefix. */
+export function joinOverlap(a, b) {
+  if (!a) return b || ''
+  if (!b) return a
+  if (a.endsWith(b)) return a
+  if (b.startsWith(a)) return b
+  const max = Math.min(a.length, b.length, 40)
+  for (let len = max; len >= 2; len--) {
+    if (a.endsWith(b.slice(0, len))) return a + b.slice(len)
+  }
+  return a + b
+}
+
+export function buildAsrUrl(url, token) {
+  const parsed = new URL(url)
+  if (!/^wss?:$/.test(parsed.protocol)) throw new Error('语音识别地址必须以 wss:// 或 ws:// 开头。')
+  if (typeof token === 'string' && token) parsed.searchParams.set('token', token)
+  return parsed.toString()
+}
+
+function friendlyError(error) {
+  const raw = error instanceof Error ? error.message : String(error || '')
+  const lower = raw.toLowerCase()
+  if (lower.includes('self-signed') || lower.includes('certificate') || lower.includes('cert_')) {
+    return '语音识别服务证书校验失败。若服务使用自签名证书，可在设置中勾选“允许自签名证书”。'
+  }
+  if (lower.includes('401') || lower.includes('403') || lower.includes('unauthorized') || lower.includes('forbidden')) {
+    return '语音识别服务拒绝了连接，请检查 token 是否正确。'
+  }
+  if (lower.includes('econnrefused') || lower.includes('etimedout') || lower.includes('enotfound') || lower.includes('socket hang up')) {
+    return '连接语音识别服务失败，请检查地址和网络。'
+  }
+  return raw || '语音识别连接出错。'
+}
+
+function hotwordList(text) {
+  return Array.from(new Set(
+    String(text || '').split(/[\n,，、;；]+/).map((w) => w.trim()).filter(Boolean)
+  )).slice(0, 100)
+}
+
+function speakerLabel(spk) {
+  if (spk === undefined || spk === null) return ''
+  return `发言人${typeof spk === 'number' ? spk + 1 : spk}：`
+}
+
+export class AsrManager {
+  constructor(store) {
+    this.store = store
+    this.sessions = new Map()
+    this.persistTimers = new Map()
+    this.disposed = false
+  }
+
+  // ---- public API -------------------------------------------------------
+
+  async startRecording(input = {}) {
+    await this.store.ensureReady()
+    const settings = await this.store.getAsrSettings()
+    const { recording } = await this.store.createRecording({
+      title: input.title,
+      noteId: input.noteId,
+      protocol: settings.protocol
+    })
+    const session = this.buildSession(recording, settings, 'recording')
+    this.sessions.set(session.id, session)
+    if (settings.url) this.connect(session)
+    else session.status = 'recording-local'
+    this.schedulePersist(session, 0)
+    return this.snapshot(session)
+  }
+
+  async appendAudio(id, buffer) {
+    await this.store.ensureReady()
+    const session = this.sessions.get(id)
+    if (!session || session.finalized) throw new Error('录音会话不存在或已结束。')
+    if (session.stopping) return this.snapshot(session)
+    if (!buffer || !buffer.length) return this.snapshot(session)
+    fs.appendFileSync(session.pcmPath, buffer)
+    session.bytesWritten += buffer.length
+    this.schedulePersist(session, 1200)
+    return { ok: true, durationMs: Math.round(session.bytesWritten / BYTES_PER_MS) }
+  }
+
+  async stop(id) {
+    await this.store.ensureReady()
+    const session = this.sessions.get(id)
+    if (!session) return this.getState(id)
+    if (session.finalized) return this.getState(id)
+    if (session.stopping) return this.snapshot(session)
+
+    session.stopping = true
+    this.padToFrame(session)
+    session.status = session.phase === 'recording' ? 'finalizing' : 'transcribing'
+    this.schedulePersist(session, 0)
+
+    if (!session.settings.url) {
+      await this.finalizeIncomplete(session, '未配置语音识别服务，录音已保存在本机，可稍后补转写。')
+      return this.getState(id)
+    }
+    if (session.bytesWritten - session.sentOffset > MAX_PENDING_BEFORE_STOP_BYTES) {
+      await this.finalizeIncomplete(session, '录音已保存，还有部分内容未转写，可在录音库补转写。')
+      return this.getState(id)
+    }
+    if (!session.ws || session.ws.readyState !== WebSocket.OPEN) {
+      if (session.stopConnectTimer) clearTimeout(session.stopConnectTimer)
+      session.stopConnectTimer = setTimeout(() => {
+        if (!session.finalized) {
+          void this.finalizeIncomplete(session, '语音识别暂时连接不上，录音已保存在本机，可稍后补转写。')
+        }
+      }, STOP_CONNECT_TIMEOUT_MS)
+    }
+    return this.snapshot(session)
+  }
+
+  async transcribe(id) {
+    await this.store.ensureReady()
+    const existing = this.sessions.get(id)
+    if (existing && !existing.finalized) return this.snapshot(existing)
+    const recording = await this.store.getRecording(id)
+    if (!recording) throw new Error('录音不存在。')
+    const settings = await this.store.getAsrSettings()
+    if (!settings.url) throw new Error('请先在设置中填写语音识别地址。')
+    let size = 0
+    try {
+      const stat = await fs.promises.stat(this.store.pcmPath(id))
+      size = stat.size
+    } catch {
+      throw new Error('这段录音没有音频文件（可能来自导入数据），无法补转写。')
+    }
+    if (size <= 0) throw new Error('这段录音没有音频内容，无法补转写。')
+
+    const session = this.buildSession(recording, settings, 'transcribing')
+    session.bytesWritten = size
+    session.sentOffset = 0
+    session.previousTranscript = recording.transcript || ''
+    session.status = 'transcribing'
+    session.needsTranscribe = true
+    this.sessions.set(id, session)
+    this.schedulePersist(session, 0)
+    this.connect(session)
+    return this.snapshot(session)
+  }
+
+  async getState(id) {
+    await this.store.ensureReady()
+    const session = this.sessions.get(id)
+    if (session) return this.snapshot(session)
+    const rec = await this.store.getRecording(id)
+    if (!rec) throw new Error('录音不存在。')
+    return {
+      id: rec.id,
+      phase: 'idle',
+      status: rec.status,
+      transcript: rec.transcript || '',
+      partial: '',
+      durationMs: rec.durationMs || 0,
+      pendingSeconds: 0,
+      needsTranscribe: Boolean(rec.needsTranscribe),
+      error: rec.error || '',
+      ended: true,
+      protocol: rec.protocol,
+      hasAudio: Boolean(rec.hasAudio)
+    }
+  }
+
+  async deleteRecording(id) {
+    await this.store.ensureReady()
+    const session = this.sessions.get(id)
+    if (session) {
+      session.finalized = true
+      this.clearSession(session)
+      this.sessions.delete(id)
+    }
+    return this.store.deleteRecording(id)
+  }
+
+  dispose() {
+    this.disposed = true
+    for (const session of this.sessions.values()) {
+      session.finalized = true
+      this.clearSession(session)
+      try { session.ws?.terminate() } catch {}
+    }
+    this.sessions.clear()
+    for (const timer of this.persistTimers.values()) clearTimeout(timer)
+    this.persistTimers.clear()
+  }
+
+  // ---- session helpers --------------------------------------------------
+
+  buildSession(recording, settings, phase) {
+    return {
+      id: recording.id,
+      protocol: settings.protocol === '2pass' ? '2pass' : 'nano',
+      settings: { ...settings },
+      phase,
+      pcmPath: this.store.pcmPath(recording.id),
+      bytesWritten: 0,
+      sentOffset: 0,
+      lastOfflineSentOffset: 0,
+      baseText: '',
+      committed: '',
+      online: '',
+      nanoSentences: [],
+      nanoKeys: new Set(),
+      partial: '',
+      previousTranscript: '',
+      status: 'connecting',
+      stopping: false,
+      finishedSent: false,
+      finalized: false,
+      needsTranscribe: false,
+      error: '',
+      ws: null,
+      connecting: false,
+      retryCount: 0,
+      retryTimer: null,
+      pumpTimer: null,
+      finalWaitTimer: null,
+      stopConnectTimer: null
+    }
+  }
+
+  snapshot(session) {
+    return {
+      id: session.id,
+      phase: session.phase,
+      status: session.status,
+      transcript: this.currentTranscript(session),
+      partial: session.partial || '',
+      durationMs: Math.round(session.bytesWritten / BYTES_PER_MS),
+      pendingSeconds: Math.max(0, Math.round((session.bytesWritten - session.sentOffset) / BYTES_PER_MS / 100) / 10),
+      needsTranscribe: Boolean(session.needsTranscribe),
+      error: session.error || '',
+      ended: Boolean(session.finalized),
+      protocol: session.protocol,
+      hasAudio: session.bytesWritten > 0
+    }
+  }
+
+  finalTranscript(session) {
+    if (session.protocol === 'nano') {
+      return session.nanoSentences
+        .map((seg) => `${speakerLabel(seg.spk)}${seg.text}`)
+        .join('\n')
+        .trim()
+    }
+    return joinOverlap(session.baseText, session.committed).trim()
+  }
+
+  currentTranscript(session) {
+    const fresh = this.finalTranscript(session)
+    if (fresh) return fresh
+    if (session.phase === 'transcribing' && session.previousTranscript) return session.previousTranscript
+    return ''
+  }
+
+  padToFrame(session) {
+    const frameBytes = session.protocol === 'nano' ? NANO_FRAME_BYTES : TWO_PASS_FRAME_BYTES
+    const remainder = session.bytesWritten % frameBytes
+    if (!remainder) return
+    const pad = frameBytes - remainder
+    try {
+      fs.appendFileSync(session.pcmPath, Buffer.alloc(pad))
+      session.bytesWritten += pad
+    } catch {}
+  }
+
+  // ---- websocket connection --------------------------------------------
+
+  connect(session) {
+    if (this.disposed || session.finalized || session.connecting || session.ws) return
+    if (!session.settings.url) return
+    let url
+    try {
+      url = buildAsrUrl(session.settings.url, session.settings.token)
+    } catch (error) {
+      session.status = session.phase === 'recording' ? 'recording-local' : 'recorded'
+      session.error = friendlyError(error)
+      session.needsTranscribe = true
+      this.schedulePersist(session, 0)
+      return
+    }
+    const ws = new WebSocket(url, {
+      rejectUnauthorized: !session.settings.tlsInsecure,
+      handshakeTimeout: 8000
+    })
+    session.connecting = true
+    session.ws = ws
+    if (session.phase === 'recording' && !session.status.includes('reconnect') && !session.stopping) session.status = 'connecting'
+    if (session.phase === 'transcribing' && !session.status.includes('reconnect')) session.status = 'transcribing'
+
+    ws.on('open', () => {
+      if (session.ws !== ws) return
+      session.connecting = false
+      session.error = ''
+      session.retryCount = 0
+      if (session.stopConnectTimer) {
+        clearTimeout(session.stopConnectTimer)
+        session.stopConnectTimer = null
+      }
+      if (session.stopping) {
+        session.status = session.phase === 'recording' ? 'finalizing' : 'transcribing'
+      } else {
+        session.status = session.phase === 'recording' ? 'live' : 'transcribing'
+      }
+      this.sendHandshake(session, ws)
+      this.startPump(session)
+      this.schedulePersist(session, 0)
+    })
+    ws.on('message', (data) => {
+      if (session.ws !== ws || session.finalized) return
+      this.handleMessage(session, data)
+    })
+    ws.on('error', (error) => {
+      if (session.ws !== ws) return
+      session.error = friendlyError(error)
+    })
+    ws.on('close', () => {
+      if (session.ws !== ws) return
+      this.handleClose(session)
+    })
+  }
+
+  sendHandshake(session, ws) {
+    const cfg = session.settings
+    const words = hotwordList(cfg.hotwords)
+    if (session.protocol === 'nano') {
+      const lines = [
+        'START',
+        `LANGUAGE:${cfg.language || 'zh'}`,
+        `SPK_THRESHOLD:${cfg.spkThreshold}`,
+        `MAX_SPEAKERS:${cfg.maxSpeakers}`,
+        `PUNC:${cfg.punc ? 'true' : 'false'}`
+      ]
+      for (const word of words) lines.push(`HOTWORDS:${word}`)
+      for (const line of lines) ws.send(line)
+    } else {
+      const hotwords = {}
+      for (const word of words) hotwords[word] = 20
+      ws.send(JSON.stringify({
+        mode: '2pass',
+        wav_name: `lingxi-${session.id}`,
+        is_speaking: true,
+        wav_format: 'pcm',
+        audio_fs: 16000,
+        chunk_size: [5, 10, 5],
+        itn: true,
+        hotwords: JSON.stringify(hotwords)
+      }))
+    }
+  }
+
+  startPump(session) {
+    if (session.pumpTimer) clearInterval(session.pumpTimer)
+    const frameMs = session.protocol === 'nano' ? 100 : 60
+    session.pumpTimer = setInterval(() => this.pump(session), frameMs)
+    this.pump(session)
+  }
+
+  pump(session) {
+    const ws = session.ws
+    if (!ws || ws.readyState !== WebSocket.OPEN || session.finalized) return
+    if (session.finishedSent) return
+    const frameBytes = session.protocol === 'nano' ? NANO_FRAME_BYTES : TWO_PASS_FRAME_BYTES
+    if (session.sentOffset + frameBytes <= session.bytesWritten) {
+      const buf = Buffer.alloc(frameBytes)
+      let fd
+      try {
+        fd = fs.openSync(session.pcmPath, 'r')
+        const read = fs.readSync(fd, buf, 0, frameBytes, session.sentOffset)
+        if (read < frameBytes) return
+        ws.send(buf, { binary: true })
+        session.sentOffset += frameBytes
+      } catch (error) {
+        session.error = friendlyError(error)
+        return
+      } finally {
+        if (fd !== undefined) {
+          try { fs.closeSync(fd) } catch {}
+        }
+      }
+    }
+    if (session.stopping && session.sentOffset >= session.bytesWritten) {
+      this.sendFinish(session, ws)
+    }
+  }
+
+  sendFinish(session, ws) {
+    if (session.finishedSent || session.finalized) return
+    session.finishedSent = true
+    try {
+      if (session.protocol === 'nano') ws.send('STOP')
+      else ws.send(JSON.stringify({ is_speaking: false }))
+    } catch (error) {
+      session.error = friendlyError(error)
+    }
+    if (session.finalWaitTimer) clearTimeout(session.finalWaitTimer)
+    session.finalWaitTimer = setTimeout(() => {
+      if (!session.finalized) void this.finalizeOnTimeout(session)
+    }, FINALIZE_TIMEOUT_MS)
+  }
+
+  handleMessage(session, data) {
+    let message
+    try {
+      message = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'))
+    } catch {
+      return
+    }
+    if (session.protocol === 'nano') {
+      const list = nanoSentences(message)
+      let changed = false
+      for (const raw of list) {
+        if (session.nanoSentences.length >= 20000) break
+        const item = parseNanoItem(raw)
+        if (!item) continue
+        const key = `${item.start ?? ''}|${item.spk ?? ''}|${item.text}`
+        if (session.nanoKeys.has(key)) continue
+        session.nanoKeys.add(key)
+        session.nanoSentences.push(item)
+        changed = true
+      }
+      if (message && typeof message === 'object' && !Array.isArray(message)) {
+        if (typeof message.partial === 'string') {
+          session.partial = cleanText(message.partial)
+          changed = true
+        }
+        if (message.is_final === true) {
+          session.partial = ''
+          if (session.stopping) {
+            void this.completeFinal(session)
+            return
+          }
+        }
+      }
+      if (changed) this.schedulePersist(session, 700)
+      return
+    }
+
+    if (!message || typeof message !== 'object') return
+    if (message.mode === '2pass-online') {
+      session.online = cleanText(typeof message.text === 'string' ? message.text : '')
+      session.partial = session.online
+      this.schedulePersist(session, 700)
+      return
+    }
+    if (message.mode === '2pass-offline') {
+      session.committed = mergeTwoPassOffline(session.committed, typeof message.text === 'string' ? message.text : '')
+      session.online = ''
+      session.partial = ''
+      session.lastOfflineSentOffset = session.sentOffset
+      this.schedulePersist(session, 700)
+      if (session.stopping && (message.is_final === true || message.is_final === undefined)) {
+        void this.completeFinal(session)
+      }
+    }
+  }
+
+  handleClose(session) {
+    session.ws = null
+    session.connecting = false
+    if (session.pumpTimer) {
+      clearInterval(session.pumpTimer)
+      session.pumpTimer = null
+    }
+    if (session.finalWaitTimer) {
+      clearTimeout(session.finalWaitTimer)
+      session.finalWaitTimer = null
+    }
+    session.finishedSent = false
+    if (session.finalized || this.disposed) return
+    session.partial = ''
+
+    if (session.protocol === 'nano') {
+      let lastEnd = 0
+      for (const seg of session.nanoSentences) {
+        if (typeof seg.end === 'number' && seg.end > lastEnd) lastEnd = seg.end
+      }
+      if (lastEnd > 0) {
+        session.sentOffset = Math.min(session.sentOffset, Math.max(0, Math.floor(lastEnd * BYTES_PER_MS)))
+      }
+    } else {
+      session.baseText = joinOverlap(session.baseText, session.committed)
+      session.committed = ''
+      session.online = ''
+      session.sentOffset = Math.min(session.sentOffset, Math.max(0, session.lastOfflineSentOffset))
+    }
+
+    if (session.stopping) {
+      session.status = session.phase === 'recording' ? 'finalizing' : 'transcribing'
+      if (!session.stopConnectTimer) {
+        session.stopConnectTimer = setTimeout(() => {
+          if (!session.finalized) {
+            void this.finalizeIncomplete(session, '语音识别断开后未能恢复，录音已保存在本机，可稍后补转写。')
+          }
+        }, STOP_CONNECT_TIMEOUT_MS)
+      }
+    } else {
+      session.status = session.phase === 'recording'
+        ? (session.settings.url ? 'reconnecting' : 'recording-local')
+        : 'transcribe-waiting'
+    }
+    this.schedulePersist(session, 300)
+    this.scheduleReconnect(session)
+  }
+
+  scheduleReconnect(session) {
+    if (this.disposed || session.finalized || session.ws || session.connecting || session.retryTimer) return
+    if (!session.settings.url) return
+    if (session.phase === 'transcribing' && session.retryCount >= MAX_2PASS_RETRIES) {
+      void this.finalizeIncomplete(session, '语音识别连接失败，请检查地址、token 或证书设置后重试。')
+      return
+    }
+    session.retryCount++
+    session.retryTimer = setTimeout(() => {
+      session.retryTimer = null
+      if (!session.finalized) this.connect(session)
+    }, RETRY_DELAY_MS)
+  }
+
+  // ---- finalization & persistence --------------------------------------
+
+  async finalizeOnTimeout(session) {
+    const text = this.finalTranscript(session)
+    if (text) await this.completeFinal(session)
+    else await this.finalizeIncomplete(session, '语音识别结束超时，录音已保存，可稍后补转写。')
+  }
+
+  async completeFinal(session) {
+    if (session.finalized) return
+    const text = this.finalTranscript(session)
+    if (!text) {
+      if (session.previousTranscript) {
+        await this.finalizeIncomplete(session, '这次没有识别到文字，已保留原有转写，录音已保存。')
+      } else {
+        await this.finalizeIncomplete(session, '没有识别到文字，录音已保存，可稍后重试转写。')
+      }
+      return
+    }
+    session.finalized = true
+    session.needsTranscribe = false
+    session.status = 'done'
+    session.error = ''
+    session.partial = ''
+    this.clearSession(session)
+    try { session.ws?.close() } catch {}
+    session.ws = null
+    await this.persistNow(session)
+    this.sessions.delete(session.id)
+  }
+
+  async finalizeIncomplete(session, message) {
+    if (session.finalized) return
+    session.finalized = true
+    session.needsTranscribe = true
+    session.status = 'recorded'
+    session.error = message || session.error || '录音已保存，可稍后补转写。'
+    session.partial = ''
+    this.clearSession(session)
+    try { session.ws?.terminate() } catch {}
+    session.ws = null
+    await this.persistNow(session)
+    this.sessions.delete(session.id)
+  }
+
+  clearSession(session) {
+    for (const key of ['retryTimer', 'pumpTimer', 'finalWaitTimer', 'stopConnectTimer']) {
+      if (session[key]) {
+        clearTimeout(session[key])
+        clearInterval(session[key])
+        session[key] = null
+      }
+    }
+    const pending = this.persistTimers.get(session.id)
+    if (pending) {
+      clearTimeout(pending)
+      this.persistTimers.delete(session.id)
+    }
+  }
+
+  schedulePersist(session, delay = 800) {
+    if (this.disposed || session.finalized) return
+    const existing = this.persistTimers.get(session.id)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      this.persistTimers.delete(session.id)
+      if (!session.finalized) void this.persistNow(session)
+    }, delay)
+    this.persistTimers.set(session.id, timer)
+  }
+
+  async persistNow(session) {
+    const pending = this.persistTimers.get(session.id)
+    if (pending) {
+      clearTimeout(pending)
+      this.persistTimers.delete(session.id)
+    }
+    try {
+      await this.store.updateRecording(session.id, {
+        status: session.status,
+        transcript: this.currentTranscript(session),
+        partial: session.partial || '',
+        needsTranscribe: Boolean(session.needsTranscribe),
+        durationMs: Math.round(session.bytesWritten / BYTES_PER_MS),
+        error: session.error || '',
+        protocol: session.protocol,
+        hasAudio: session.bytesWritten > 0
+      })
+    } catch {
+      // Persistence failure must not crash an active recording; the next update retries.
+    }
+  }
+}

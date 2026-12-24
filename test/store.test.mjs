@@ -1,0 +1,114 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { NoteStore } from '../dsh/store.js'
+import { createTools } from '../dsh/tools.js'
+
+async function tempStore() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-notes-test-'))
+  const store = new NoteStore(dir)
+  await store.ensureReady()
+  return { dir, store }
+}
+
+test('notes, categories and export/import round trip', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    const { category } = await store.createCategory('工作')
+    const { note } = await store.createNote({ title: '周会', content: '讨论排期', categoryId: category.id })
+    assert.equal(note.categoryId, category.id)
+    await store.updateNote(note.id, { content: '讨论排期和预算' })
+    const exported = await store.exportAll()
+    assert.equal(exported.notes.length, 1)
+    assert.equal(exported.notes[0].content, '讨论排期和预算')
+    assert.equal(exported.settings, undefined)
+
+    // Importing the same payload again should skip existing ids.
+    const summary = await store.importData(exported)
+    assert.equal(summary.notesAdded, 0)
+    assert.equal(summary.notesSkipped, 1)
+
+    // Importing a different note adds it and preserves its category by name.
+    const summary2 = await store.importData({
+      categories: [{ id: 'cat_imported', name: '生活' }],
+      notes: [{ id: 'note_imported', title: '采购清单', content: '牛奶', categoryId: 'cat_imported', createdAt: '2026-01-01T00:00:00.000Z' }]
+    })
+    assert.equal(summary2.notesAdded, 1)
+    const data = await store.getBundle()
+    const imported = data.notes.find((n) => n.id === 'note_imported')
+    assert.equal(data.categories.find((c) => c.id === imported.categoryId).name, '生活')
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('deleting a category keeps notes as uncategorized', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    const { category } = await store.createCategory('临时')
+    const { note } = await store.createNote({ title: '笔记', content: 'x', categoryId: category.id })
+    await store.deleteCategory(category.id)
+    const data = await store.getBundle()
+    assert.equal(data.notes.find((n) => n.id === note.id).categoryId, '')
+    assert.equal(data.categories.length, 0)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('settings mask the token and allow updating or clearing it', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    let masked = await store.updateSettings({ url: 'wss://host:10095/', token: 'secret-token' })
+    assert.equal(masked.token, undefined)
+    assert.equal(masked.tokenConfigured, true)
+    const internal = await store.getAsrSettings()
+    assert.equal(internal.token, 'secret-token')
+    masked = await store.updateSettings({ clearToken: true })
+    assert.equal(masked.tokenConfigured, false)
+    assert.equal((await store.getAsrSettings()).token, '')
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('AI tools list, search, read and create notes', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    const { category } = await store.createCategory('会议')
+    const { note } = await store.createNote({ title: '项目周会', content: '讨论了排期和预算', categoryId: category.id })
+    const context = { noteId: note.id, recordingId: '' }
+    const tools = createTools(store, context)
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
+
+    const list = await byName.lingxi_list_notes.execute({})
+    assert.equal(list.total, 1)
+    assert.equal(list.notes[0].title, '项目周会')
+
+    const search = await byName.lingxi_search_notes.execute({ query: '预算' })
+    assert.equal(search.notes.length, 1)
+    assert.match(search.notes[0].snippet, /预算/)
+
+    const read = await byName.lingxi_read_note.execute({ id: note.id })
+    assert.equal(read.note.content, '讨论了排期和预算')
+    assert.equal(read.note.categoryName, '会议')
+
+    const contextResult = await byName.lingxi_get_current_context.execute({})
+    assert.equal(contextResult.currentNote.id, note.id)
+
+    const created = await byName.lingxi_create_note.execute({ title: '纪要', content: '待办：周报' })
+    assert.equal(created.created, true)
+    const duplicate = await byName.lingxi_create_note.execute({ title: '纪要', content: '待办：周报' })
+    assert.equal(duplicate.created, false)
+    assert.equal(duplicate.note.id, created.note.id)
+
+    const appended = await byName.lingxi_append_to_note.execute({ id: note.id, heading: '补充', text: '确认负责人' })
+    assert.match(appended.note.preview, /补充/)
+    const reread = await byName.lingxi_read_note.execute({ id: note.id })
+    assert.match(reread.note.content, /确认负责人/)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})

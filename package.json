@@ -1,0 +1,49 @@
+{
+  "name": "lingxi-notes-workbench",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "灵犀笔记：个人本地笔记工作台，支持分类整理、录音实时转写与 BISHENG AI 会议纪要、归纳与笔记问答。",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wocall88/lingxi-notes-workbench.git"
+  },
+  "license": "MIT",
+  "author": "",
+  "main": "./dsh/index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "dsh-desktop-workbenches"
+      ]
+    }
+  },
+  "exports": {
+    ".": "./dsh/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "dsh",
+    "lib/client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node scripts/check-package.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": ">=3.18.2 <4.0.0-0",
+    "ws": "^8.18.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.2.0-alpha.3 <5.0.0-0"
+  }
+}

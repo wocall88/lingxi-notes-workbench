@@ -1,0 +1,5 @@
+- insert:
+    - id: lingxi-notes
+      name: lingxi-notes-workbench
+      config:
+        root: !!js dshHomePath('lingxi-notes')
