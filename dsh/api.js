@@ -67,6 +67,86 @@ function safeError(error) {
   return { message: message || '操作失败。', status: 400 }
 }
 
+function safeGet(ctx, name) {
+  try {
+    if (typeof ctx.get === 'function') return ctx.get(name)
+    return ctx[name]
+  } catch {
+    return undefined
+  }
+}
+
+function providerRows(value) {
+  const rows = Array.isArray(value) ? value : Array.isArray(value?.providers) ? value.providers : []
+  return rows.filter((item) => item && typeof item.id === 'string' && item.id)
+}
+
+function modelRows(value) {
+  const rows = Array.isArray(value) ? value : Array.isArray(value?.models) ? value.models : []
+  const models = []
+  const seen = new Set()
+  for (const item of rows) {
+    const id = typeof item?.id === 'string' ? item.id : ''
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    models.push({
+      id,
+      name: typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : id
+    })
+  }
+  return models
+}
+
+/** List the models BISHENG currently offers, grouped by provider. */
+async function listHostModels(ctx) {
+  const llm = safeGet(ctx, 'llm')
+  if (!llm || typeof llm.listProviders !== 'function') {
+    return { providers: [], default: { provider: '', model: '' }, errors: ['当前 BISHENG 没有提供模型列表接口。'] }
+  }
+  let defaultSelection = null
+  try {
+    const defaults = safeGet(ctx, 'agentDefaultModel')
+    defaultSelection = defaults && typeof defaults.currentSelection === 'function' ? defaults.currentSelection() : null
+  } catch {
+    defaultSelection = null
+  }
+  const fallbackDefault = {
+    provider: typeof defaultSelection?.provider === 'string' ? defaultSelection.provider : '',
+    model: typeof defaultSelection?.model === 'string' ? defaultSelection.model : ''
+  }
+  let providerList
+  try {
+    providerList = providerRows(await llm.listProviders())
+  } catch (error) {
+    return { providers: [], default: fallbackDefault, errors: [error instanceof Error ? error.message : String(error)] }
+  }
+  const results = await Promise.all(providerList.map(async (provider) => {
+    const id = provider.id
+    const name = (typeof provider.name === 'string' && provider.name)
+      || (typeof provider.displayName === 'string' && provider.displayName)
+      || id
+    try {
+      if (typeof llm.listModels !== 'function') {
+        return { provider: id, name, models: [], error: '当前 BISHENG 不支持列出模型。' }
+      }
+      return { provider: id, name, models: modelRows(await llm.listModels(id)), error: '' }
+    } catch (error) {
+      return { provider: id, name, models: [], error: error instanceof Error ? error.message : String(error) }
+    }
+  }))
+  const providers = results
+    .filter((item) => item.models.length)
+    .map(({ provider, name, models }) => ({ provider, name, models }))
+  if (fallbackDefault.provider) {
+    providers.sort((left, right) => Number(right.provider === fallbackDefault.provider) - Number(left.provider === fallbackDefault.provider))
+  }
+  return {
+    providers,
+    default: fallbackDefault,
+    errors: results.filter((item) => item.error).map((item) => `${item.name}：${item.error}`)
+  }
+}
+
 export function registerRoutes(ctx, store, asr, context) {
   const routes = new Map()
 
@@ -120,6 +200,34 @@ export function registerRoutes(ctx, store, asr, context) {
   route('/settings/ai', 'POST', async (request) => {
     const body = await readJson(request)
     return jsonResponse({ settings: await store.updateAiSettings(body) })
+  })
+
+  route('/models', 'GET', async () => jsonResponse(await listHostModels(ctx)))
+
+  route('/models/apply', 'POST', async (request) => {
+    const body = await readJson(request)
+    const sessionId = needId(body.sessionId, '会话标识')
+    const provider = String(body.provider || '').trim()
+    const model = String(body.model || '').trim()
+    if (!provider || !model) throw new RouteError('缺少模型标识。')
+    const controller = safeGet(ctx, 'sessionController')
+    if (!controller || typeof controller.selectModel !== 'function') {
+      return jsonResponse({ ok: false, error: '当前 BISHENG 不支持在服务端切换会话模型。' })
+    }
+    const reasoningEffort = typeof body.reasoningEffort === 'string' && body.reasoningEffort.trim()
+      ? body.reasoningEffort.trim()
+      : undefined
+    try {
+      const result = await controller.selectModel({
+        sessionId,
+        provider,
+        model,
+        ...(reasoningEffort ? { reasoningEffort } : {})
+      })
+      return jsonResponse({ ok: true, selected: result?.selected || { provider, model } })
+    } catch (error) {
+      return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) })
+    }
   })
 
   route('/export', 'GET', async () => {

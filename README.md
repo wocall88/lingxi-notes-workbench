@@ -34,6 +34,8 @@ AI 助手标题栏显示当前打开的笔记，并提供“新建对话”“�
 
 录音标题位于录音窗口顶部标题栏，可直接修改并保存。设置中新增“AI 对话模型”，可从 BISHENG 可用模型列表中选择对话模型（默认跟随 BISHENG 默认模型）；当对话提示“本轮运行失败 Upstream model request failed”时可切换到其他可用模型，保存后对本工作台的 AI 对话生效，AI 助手面板也提供“模型设置”快捷入口。
 
+模型列表与切换方式与招投标工作台一致：服务端通过宿主 LLM 注册表（`ctx.get('llm')` 的 `listProviders` / `listModels`）列出可用模型并暴露 `/api/lingxi-notes/models`；选择后通过宿主会话控制器（`ctx.get('sessionController').selectModel`）在服务端切换当前会话模型，接口为 `/api/lingxi-notes/models/apply`。客户端在服务端接口不可用时才回退到宿主客户端的模型目录。
+
 ## 限制
 
 - 导出包只包含笔记文字、分类和录音转写文字，不包含音频文件；音频留在本机 `audio/` 目录。
