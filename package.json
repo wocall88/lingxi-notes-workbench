@@ -1,6 +1,6 @@
 {
   "name": "lingxi-notes-workbench",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "private": true,
   "type": "module",
   "description": "灵犀笔记：个人本地笔记工作台，支持分类整理、录音实时转写与 BISHENG AI 会议纪要、归纳与笔记问答。",
