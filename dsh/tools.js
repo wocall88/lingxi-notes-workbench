@@ -391,14 +391,15 @@ export function createTools(store, context) {
 
   const saveRecordingMinutes = tool({
     name: 'lingxi_save_recording_minutes',
-    description: '保存 AI 生成的会议纪要到一段录音，并写入笔记：默认新建一篇笔记，内容依次包含干净的录音链接、录音转写文字和会议纪要。提供 noteId 时追加到指定笔记；相同内容不会重复创建。用于录音纪要生成后用户确认保存时。',
+    description: '保存 AI 生成的会议纪要到一段录音，并写入笔记：默认追加到用户当前打开的笔记（没有当前笔记时新建一篇），内容依次包含干净的录音链接、录音转写文字和会议纪要。提供 noteId 时追加到指定笔记；传 newNote=true 强制新建笔记。相同内容不会重复写入。用于录音纪要生成后用户确认保存时。',
     properties: {
       recordingId: stringProp('录音 id'),
       minutes: stringProp('完整的会议纪要正文（Markdown）'),
-      noteId: stringProp('可选：保存到已有笔记的 id；留空则新建笔记。')
+      noteId: stringProp('可选：保存到已有笔记的 id；留空时优先用用户当前打开的笔记。'),
+      newNote: { type: 'boolean', description: '可选：传 true 时新建一篇笔记，不追加到当前笔记。' }
     },
     required: ['recordingId', 'minutes'],
-    async execute({ recordingId, minutes, noteId }) {
+    async execute({ recordingId, minutes, noteId, newNote }) {
       const data = await store.getBundle()
       const recording = data.recordings.find((r) => r.id === recordingId)
       if (!recording) throw new Error('录音不存在，可能已被删除。')
@@ -409,22 +410,72 @@ export function createTools(store, context) {
       const link = recordingLinkMarkdown(updatedRecording)
       const block = recordingNoteBlock(updatedRecording, cleanMinutes, updatedRecording.transcript)
       const names = categoryNames(data)
-      if (noteId) {
-        const note = data.notes.find((n) => n.id === noteId)
+      const targetId = !newNote ? (noteId || context.noteId || '') : ''
+      if (targetId) {
+        const note = data.notes.find((n) => n.id === targetId)
         if (!note) throw new Error('目标笔记不存在，可能已被删除。')
-        if (String(note.content || '').includes(link)) {
-          return { ok: true, updated: false, noteId: note.id, title: note.title, message: '目标笔记已经包含这段录音的链接和内容。' }
+        const base = String(note.content || '')
+        if (base.includes(link)) {
+          if (base.includes(cleanMinutes)) {
+            await store.updateRecording(recording.id, { noteId: note.id })
+            return { ok: true, updated: false, noteId: note.id, title: note.title, message: '目标笔记已经包含这段录音的链接和会议纪要。' }
+          }
+          const content = `${base}${base.trim() ? '\n\n' : ''}### 会议纪要\n\n${cleanMinutes}`
+          const { note: saved } = await store.updateNote(note.id, { content })
+          await store.updateRecording(recording.id, { noteId: saved.id })
+          return { ok: true, updated: true, noteId: saved.id, title: saved.title, note: noteSummary(saved, names.get(saved.categoryId)) }
         }
-        const base = note.content || ''
         const content = `${base}${base.trim() ? '\n\n' : ''}${block}`
         const { note: saved } = await store.updateNote(note.id, { content })
+        await store.updateRecording(recording.id, { noteId: saved.id })
         return { ok: true, updated: true, noteId: saved.id, title: saved.title, note: noteSummary(saved, names.get(saved.categoryId)) }
       }
       const title = `${String(recording.title || '录音').replace(/[\[\]\r\n]+/g, ' ').trim() || '录音'} 会议纪要`
       const existing = data.notes.find((n) => n.title === title && n.content === block)
       if (existing) {
+        await store.updateRecording(recording.id, { noteId: existing.id })
         return { ok: true, created: false, noteId: existing.id, title: existing.title, note: noteSummary(existing, names.get(existing.categoryId)) }
       }
+      const { note } = await store.createNote({ title, content: block, categoryId: '' })
+      await store.updateRecording(recording.id, { noteId: note.id })
+      return { ok: true, created: true, noteId: note.id, title: note.title, note: noteSummary(note, names.get(note.categoryId)) }
+    }
+  })
+
+  const insertRecordingToNote = tool({
+    name: 'lingxi_insert_recording_to_note',
+    description: '把一段录音的干净链接、转写文字（以及已有的会议纪要）插入到用户当前打开的笔记；没有当前笔记时新建笔记。用于“把这个录音插入当前笔记”“把录音链接和文字内容放到笔记里”。指定 noteId 可插入到别的笔记；已包含该录音链接时不会重复插入。',
+    properties: {
+      recordingId: stringProp('录音 id，可留空使用当前录音'),
+      noteId: stringProp('可选：目标笔记 id；留空时用用户当前打开的笔记。')
+    },
+    required: [],
+    async execute({ recordingId, noteId }) {
+      const data = await store.getBundle()
+      let recording = recordingId ? data.recordings.find((r) => r.id === recordingId) : data.recordings.find((r) => r.id === context.recordingId)
+      if (!recording && !recordingId && context.noteId) {
+        recording = [...data.recordings]
+          .filter((r) => r.noteId === context.noteId)
+          .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0]
+      }
+      if (!recording) throw new Error('没有找到录音。')
+      const link = recordingLinkMarkdown(recording)
+      const block = recordingNoteBlock(recording, recording.minutes || '', recording.transcript || '')
+      const names = categoryNames(data)
+      const targetId = noteId || context.noteId || ''
+      if (targetId) {
+        const note = data.notes.find((n) => n.id === targetId)
+        if (!note) throw new Error('目标笔记不存在，可能已被删除。')
+        const base = String(note.content || '')
+        if (base.includes(link)) {
+          return { ok: true, updated: false, noteId: note.id, title: note.title, message: '目标笔记已包含这段录音链接。' }
+        }
+        const content = `${base}${base.trim() ? '\n\n' : ''}${block}`
+        const { note: saved } = await store.updateNote(note.id, { content })
+        await store.updateRecording(recording.id, { noteId: saved.id })
+        return { ok: true, updated: true, noteId: saved.id, title: saved.title, note: noteSummary(saved, names.get(saved.categoryId)) }
+      }
+      const title = `${String(recording.title || '录音').replace(/[\[\]\r\n]+/g, ' ').trim() || '录音'}`
       const { note } = await store.createNote({ title, content: block, categoryId: '' })
       await store.updateRecording(recording.id, { noteId: note.id })
       return { ok: true, created: true, noteId: note.id, title: note.title, note: noteSummary(note, names.get(note.categoryId)) }
@@ -442,6 +493,7 @@ export function createTools(store, context) {
     updateNoteMeta,
     listRecordings,
     readRecording,
-    saveRecordingMinutes
+    saveRecordingMinutes,
+    insertRecordingToNote
   ]
 }
