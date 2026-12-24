@@ -140,6 +140,34 @@ export class AsrManager {
     return this.snapshot(session)
   }
 
+  async continueRecording(id) {
+    await this.store.ensureReady()
+    const running = this.sessions.get(id)
+    if (running && !running.finalized) return this.snapshot(running)
+    const recording = await this.store.getRecording(id)
+    if (!recording) throw new Error('录音不存在。')
+    let size = 0
+    try {
+      size = (await fs.promises.stat(this.store.pcmPath(id))).size
+    } catch {}
+    if (!size) throw new Error('这段录音没有音频文件（可能来自导入数据），无法继续录音，请开始新录音。')
+    const settings = await this.store.getAsrSettings()
+    const session = this.buildSession(recording, settings, 'recording')
+    session.bytesWritten = size
+    session.sentOffset = size
+    session.streamStartOffset = size
+    session.lastOfflineSentOffset = size
+    session.continuation = true
+    session.priorTranscript = recording.transcript || ''
+    session.title = recording.title || ''
+    session.needsTranscribe = false
+    session.status = settings.url ? 'connecting' : 'recording-local'
+    this.sessions.set(id, session)
+    this.schedulePersist(session, 0)
+    if (settings.url) this.connect(session)
+    return this.snapshot(session)
+  }
+
   async appendAudio(id, buffer) {
     await this.store.ensureReady()
     const session = this.sessions.get(id)
@@ -272,6 +300,9 @@ export class AsrManager {
       baseText: '',
       committed: '',
       online: '',
+      priorTranscript: '',
+      streamStartOffset: 0,
+      continuation: false,
       nanoSentences: [],
       nanoKeys: new Set(),
       partial: '',
@@ -311,12 +342,16 @@ export class AsrManager {
 
   finalTranscript(session) {
     if (session.protocol === 'nano') {
-      return session.nanoSentences
+      const fresh = session.nanoSentences
         .map((seg) => `${speakerLabel(seg.spk)}${seg.text}`)
         .join('\n')
         .trim()
+      if (!fresh) return session.priorTranscript || ''
+      return session.priorTranscript ? `${session.priorTranscript}\n${fresh}` : fresh
     }
-    return joinOverlap(session.baseText, session.committed).trim()
+    const fresh = joinOverlap(session.baseText, session.committed).trim()
+    if (!fresh) return session.priorTranscript || ''
+    return session.priorTranscript ? joinOverlap(session.priorTranscript, fresh) : fresh
   }
 
   currentTranscript(session) {
@@ -548,14 +583,13 @@ export class AsrManager {
       for (const seg of session.nanoSentences) {
         if (typeof seg.end === 'number' && seg.end > lastEnd) lastEnd = seg.end
       }
-      if (lastEnd > 0) {
-        session.sentOffset = Math.min(session.sentOffset, Math.max(0, Math.floor(lastEnd * BYTES_PER_MS)))
-      }
+      const boundary = session.streamStartOffset + Math.max(0, Math.floor(lastEnd * BYTES_PER_MS))
+      session.sentOffset = Math.min(session.sentOffset, boundary)
     } else {
       session.baseText = joinOverlap(session.baseText, session.committed)
       session.committed = ''
       session.online = ''
-      session.sentOffset = Math.min(session.sentOffset, Math.max(0, session.lastOfflineSentOffset))
+      session.sentOffset = Math.min(session.sentOffset, Math.max(session.streamStartOffset, session.lastOfflineSentOffset))
     }
 
     if (session.stopping) {

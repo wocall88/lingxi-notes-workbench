@@ -158,3 +158,60 @@ test('unreachable ASR keeps the recording locally and marks it for later transcr
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
+
+test('continuing a recording appends audio and transcript to the same recording', async () => {
+  let connectionCount = 0
+  const env = await setup('nano', (socket) => {
+    const connection = ++connectionCount
+    const text = connection === 1 ? '第一段。' : '第二段。'
+    let replied = false
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        if (data.toString() === 'STOP') {
+          socket.send(JSON.stringify({
+            sentences: [{ text, start: 0, end: 100, spk: 0 }],
+            partial: '',
+            is_final: true
+          }))
+        }
+        return
+      }
+      if (!replied) {
+        replied = true
+        socket.send(JSON.stringify({
+          sentences: [{ text, start: 0, end: 100, spk: 0 }],
+          partial: '',
+          is_final: false
+        }))
+      }
+    })
+  })
+  try {
+    const started = await env.manager.startRecording({ title: '续录测试' })
+    const id = started.id
+    await env.manager.appendAudio(id, Buffer.alloc(3200))
+    await env.manager.appendAudio(id, Buffer.alloc(3200))
+    await env.manager.stop(id)
+    assert.ok(await waitFor(async () => (await env.manager.getState(id)).status === 'done'))
+    const first = await env.manager.getState(id)
+    assert.equal(first.transcript, '发言人1：第一段。')
+    assert.equal(first.durationMs, 200)
+
+    const continued = await env.manager.continueRecording(id)
+    assert.equal(continued.phase, 'recording')
+    assert.equal(continued.transcript, '发言人1：第一段。')
+    assert.equal(continued.durationMs, 200)
+    await env.manager.appendAudio(id, Buffer.alloc(3200))
+    assert.ok(await waitFor(async () => (await env.manager.getState(id)).transcript.includes('第二段')))
+    await env.manager.stop(id)
+    assert.ok(await waitFor(async () => (await env.manager.getState(id)).status === 'done'))
+    const final = await env.manager.getState(id)
+    assert.equal(final.transcript, '发言人1：第一段。\n发言人1：第二段。')
+    assert.equal(final.durationMs, 300)
+    const saved = await env.store.getRecording(id)
+    assert.equal(saved.transcript, final.transcript)
+    assert.equal(saved.durationMs, 300)
+  } finally {
+    await cleanup(env)
+  }
+})

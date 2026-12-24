@@ -141,6 +141,10 @@ export function registerRoutes(ctx, store, asr, context) {
     const body = await readJson(request)
     return jsonResponse({ recording: await asr.startRecording({ title: body.title, noteId: body.noteId }) })
   })
+  route('/recording/continue', 'POST', async (request) => {
+    const body = await readJson(request)
+    return jsonResponse({ recording: await asr.continueRecording(needId(body.id, '录音标识')) })
+  })
   route('/recording/stop', 'POST', async (request) => {
     const body = await readJson(request)
     return jsonResponse({ recording: await asr.stop(needId(body.id, '录音标识')) })
