@@ -387,10 +387,22 @@ export class AsrManager {
       this.schedulePersist(session, 0)
       return
     }
-    const ws = new WebSocket(url, {
-      rejectUnauthorized: !session.settings.tlsInsecure,
-      handshakeTimeout: 8000
-    })
+    let ws
+    try {
+      ws = new WebSocket(url, {
+        rejectUnauthorized: !session.settings.tlsInsecure,
+        handshakeTimeout: 8000
+      })
+    } catch (error) {
+      session.connecting = false
+      session.ws = null
+      session.error = friendlyError(error)
+      session.needsTranscribe = true
+      session.status = session.phase === 'recording' ? 'recording-local' : 'recorded'
+      this.schedulePersist(session, 0)
+      this.scheduleReconnect(session)
+      return
+    }
     session.connecting = true
     session.ws = ws
     if (session.phase === 'recording' && !session.status.includes('reconnect') && !session.stopping) session.status = 'connecting'
@@ -421,6 +433,10 @@ export class AsrManager {
     ws.on('error', (error) => {
       if (session.ws !== ws) return
       session.error = friendlyError(error)
+      if (!session.stopping) {
+        session.status = session.phase === 'recording' ? 'reconnecting' : 'transcribe-waiting'
+      }
+      this.schedulePersist(session, 0)
     })
     ws.on('close', () => {
       if (session.ws !== ws) return
