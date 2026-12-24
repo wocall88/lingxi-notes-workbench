@@ -61,12 +61,18 @@ function recordingLinkMarkdown(recording) {
   return `[录音：${title}](lingxi-recording://${recording.id})`
 }
 
+function minutesSection(minutes) {
+  const clean = String(minutes || '').trim()
+  if (!clean) return ''
+  return /^#{1,6}\s*会议纪要/.test(clean) ? clean : `### 会议纪要\n\n${clean}`
+}
+
 function recordingNoteBlock(recording, minutes, transcript) {
   const blocks = [recordingLinkMarkdown(recording)]
   const text = String(transcript ?? recording.transcript ?? '').trim()
   if (text) blocks.push(`### 文字内容\n\n${text}`)
-  const cleanMinutes = String(minutes ?? recording.minutes ?? '').trim()
-  if (cleanMinutes) blocks.push(`### 会议纪要\n\n${cleanMinutes}`)
+  const section = minutesSection(minutes ?? recording.minutes ?? '')
+  if (section) blocks.push(section)
   return blocks.join('\n\n')
 }
 
@@ -420,7 +426,7 @@ export function createTools(store, context) {
             await store.updateRecording(recording.id, { noteId: note.id })
             return { ok: true, updated: false, noteId: note.id, title: note.title, message: '目标笔记已经包含这段录音的链接和会议纪要。' }
           }
-          const content = `${base}${base.trim() ? '\n\n' : ''}### 会议纪要\n\n${cleanMinutes}`
+          const content = `${base}${base.trim() ? '\n\n' : ''}${minutesSection(cleanMinutes)}`
           const { note: saved } = await store.updateNote(note.id, { content })
           await store.updateRecording(recording.id, { noteId: saved.id })
           return { ok: true, updated: true, noteId: saved.id, title: saved.title, note: noteSummary(saved, names.get(saved.categoryId)) }
@@ -439,6 +445,25 @@ export function createTools(store, context) {
       const { note } = await store.createNote({ title, content: block, categoryId: '' })
       await store.updateRecording(recording.id, { noteId: note.id })
       return { ok: true, created: true, noteId: note.id, title: note.title, note: noteSummary(note, names.get(note.categoryId)) }
+    }
+  })
+
+  const updateRecordingMinutes = tool({
+    name: 'lingxi_update_recording_minutes',
+    description: '把 AI 生成的会议纪要保存到一段录音的“会议纪要”记录中，供录音窗口的“会议纪要”标签页显示；不修改任何笔记。录音停止后自动生成纪要时使用这个工具，然后告诉用户可在录音窗口的“会议纪要”页单独插入笔记。',
+    properties: {
+      recordingId: stringProp('录音 id'),
+      minutes: stringProp('完整的会议纪要正文（Markdown）')
+    },
+    required: ['recordingId', 'minutes'],
+    async execute({ recordingId, minutes }) {
+      const data = await store.getBundle()
+      const recording = data.recordings.find((r) => r.id === recordingId)
+      if (!recording) throw new Error('录音不存在，可能已被删除。')
+      const cleanMinutes = String(minutes || '').trim()
+      if (!cleanMinutes) throw new Error('会议纪要内容不能为空。')
+      await store.updateRecording(recording.id, { minutes: cleanMinutes })
+      return { ok: true, recordingId: recording.id, title: recording.title, minutesLength: cleanMinutes.length }
     }
   })
 
@@ -494,6 +519,7 @@ export function createTools(store, context) {
     listRecordings,
     readRecording,
     saveRecordingMinutes,
+    updateRecordingMinutes,
     insertRecordingToNote
   ]
 }

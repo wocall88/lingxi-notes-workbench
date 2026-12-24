@@ -160,7 +160,7 @@ test('saving recording minutes creates a note with clean link, transcript and mi
     assert.match(note.content, /^\[录音：产品周会\]\(lingxi-recording:\/\/rec_/)
     assert.match(note.content, /### 文字内容/)
     assert.match(note.content, /发言人1：讨论下季度预算。/)
-    assert.match(note.content, /### 会议纪要/)
+    assert.match(note.content, /## 会议纪要/)
     assert.match(note.content, /决定下季度预算为 10 万。/)
     assert.equal(data.recordings.find((r) => r.id === recording.id).minutes, '## 会议纪要\n\n决定下季度预算为 10 万。')
     const again = await byName.lingxi_save_recording_minutes.execute({
@@ -201,6 +201,26 @@ test('AI recording tools default to the current note and insert link plus transc
     assert.match(saved.content, /确认下一步计划。/)
     assert.equal(data.notes.length, 1)
     assert.equal(data.recordings.find((r) => r.id === recording.id).minutes, minutes)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('updating recording minutes stores them on the recording without touching notes', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    const { recording } = await store.createRecording({ title: '自动纪要' })
+    await store.updateRecording(recording.id, { transcript: '发言人1：内容。' })
+    const tools = createTools(store, { noteId: '', recordingId: recording.id })
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
+    const result = await byName.lingxi_update_recording_minutes.execute({
+      recordingId: recording.id,
+      minutes: '### 会议纪要\n\n自动生成内容。'
+    })
+    assert.equal(result.ok, true)
+    const data = await store.getBundle()
+    assert.equal(data.notes.length, 0)
+    assert.equal(data.recordings.find((r) => r.id === recording.id).minutes, '### 会议纪要\n\n自动生成内容。')
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
   }
