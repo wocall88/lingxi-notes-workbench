@@ -142,3 +142,33 @@ test('AI tools list, search, read and create notes', async () => {
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
+
+test('saving recording minutes creates a note with clean link, transcript and minutes', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    const { recording } = await store.createRecording({ title: '产品周会' })
+    await store.updateRecording(recording.id, { transcript: '发言人1：讨论下季度预算。' })
+    const tools = createTools(store, { noteId: '', recordingId: recording.id })
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
+    const result = await byName.lingxi_save_recording_minutes.execute({
+      recordingId: recording.id,
+      minutes: '## 会议纪要\n\n决定下季度预算为 10 万。'
+    })
+    assert.equal(result.created, true)
+    const data = await store.getBundle()
+    const note = data.notes.find((n) => n.id === result.noteId)
+    assert.match(note.content, /^\[录音：产品周会\]\(lingxi-recording:\/\/rec_/)
+    assert.match(note.content, /### 文字内容/)
+    assert.match(note.content, /发言人1：讨论下季度预算。/)
+    assert.match(note.content, /### 会议纪要/)
+    assert.match(note.content, /决定下季度预算为 10 万。/)
+    assert.equal(data.recordings.find((r) => r.id === recording.id).minutes, '## 会议纪要\n\n决定下季度预算为 10 万。')
+    const again = await byName.lingxi_save_recording_minutes.execute({
+      recordingId: recording.id,
+      minutes: '## 会议纪要\n\n决定下季度预算为 10 万。'
+    })
+    assert.equal(again.created, false)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})

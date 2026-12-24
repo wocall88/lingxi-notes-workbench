@@ -96,6 +96,7 @@ export class NoteStore {
         // keep its audio on disk and let the user re-run transcription when ready.
         let changed = false
         for (const rec of this.data.recordings) {
+          if (typeof rec.minutes !== 'string') rec.minutes = ''
           if (ACTIVE_RECORDING_STATUSES.has(rec.status)) {
             rec.status = 'recorded'
             rec.partial = ''
@@ -335,6 +336,7 @@ export class NoteStore {
         createdAt: now,
         durationMs: 0,
         transcript: '',
+        minutes: '',
         partial: '',
         status: 'recording',
         needsTranscribe: false,
@@ -358,6 +360,7 @@ export class NoteStore {
         if (typeof patch[key] === 'string') rec[key] = patch[key]
       }
       if (typeof patch.transcript === 'string') rec.transcript = asString(patch.transcript, 2_000_000)
+      if (typeof patch.minutes === 'string') rec.minutes = asString(patch.minutes, 2_000_000)
       if (typeof patch.title === 'string' && patch.title.trim()) rec.title = asString(patch.title.trim(), 200)
       if (typeof patch.noteId === 'string') {
         rec.noteId = patch.noteId === '' || this.data.notes.some((n) => n.id === patch.noteId) ? patch.noteId : rec.noteId
@@ -463,6 +466,7 @@ export class NoteStore {
           createdAt: typeof raw.createdAt === 'string' && !Number.isNaN(Date.parse(raw.createdAt)) ? new Date(raw.createdAt).toISOString() : nowIso(),
           durationMs: Math.max(0, Math.round(asNumber(raw.durationMs, 0, 0, 1e12))),
           transcript: asString(typeof raw.transcript === 'string' ? raw.transcript : '', 2_000_000),
+          minutes: asString(typeof raw.minutes === 'string' ? raw.minutes : '', 2_000_000),
           partial: '',
           status: 'recorded',
           needsTranscribe: false,

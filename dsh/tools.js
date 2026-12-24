@@ -56,6 +56,20 @@ function categoryNames(data) {
   return new Map(data.categories.map((c) => [c.id, c.name]))
 }
 
+function recordingLinkMarkdown(recording) {
+  const title = String(recording.title || '录音').replace(/[\[\]\r\n]+/g, ' ').trim() || '录音'
+  return `[录音：${title}](lingxi-recording://${recording.id})`
+}
+
+function recordingNoteBlock(recording, minutes, transcript) {
+  const blocks = [recordingLinkMarkdown(recording)]
+  const text = String(transcript ?? recording.transcript ?? '').trim()
+  if (text) blocks.push(`### 文字内容\n\n${text}`)
+  const cleanMinutes = String(minutes ?? recording.minutes ?? '').trim()
+  if (cleanMinutes) blocks.push(`### 会议纪要\n\n${cleanMinutes}`)
+  return blocks.join('\n\n')
+}
+
 export function createTools(store, context) {
   const listNotes = tool({
     name: 'lingxi_list_notes',
@@ -208,7 +222,9 @@ export function createTools(store, context) {
           status: recording.status,
           needsTranscribe: Boolean(recording.needsTranscribe),
           transcript: clip(recording.transcript || '', 12000),
-          truncated: String(recording.transcript || '').length > 12000
+          truncated: String(recording.transcript || '').length > 12000,
+          minutes: clip(recording.minutes || '', 12000),
+          minutesTruncated: String(recording.minutes || '').length > 12000
         } : null,
         categories: data.categories.map((c) => ({
           id: c.id,
@@ -330,6 +346,7 @@ export function createTools(store, context) {
             durationMs: r.durationMs,
             status: r.status,
             needsTranscribe: Boolean(r.needsTranscribe),
+            hasMinutes: Boolean(r.minutes),
             preview: clip(String(r.transcript || '').replace(/\s+/g, ' '), 200)
           }
         })
@@ -364,9 +381,53 @@ export function createTools(store, context) {
           status: rec.status,
           needsTranscribe: Boolean(rec.needsTranscribe),
           transcript: clip(text, 30000),
-          truncated: text.length > 30000
+          truncated: text.length > 30000,
+          minutes: clip(String(rec.minutes || ''), 30000),
+          minutesTruncated: String(rec.minutes || '').length > 30000
         }
       }
+    }
+  })
+
+  const saveRecordingMinutes = tool({
+    name: 'lingxi_save_recording_minutes',
+    description: '保存 AI 生成的会议纪要到一段录音，并写入笔记：默认新建一篇笔记，内容依次包含干净的录音链接、录音转写文字和会议纪要。提供 noteId 时追加到指定笔记；相同内容不会重复创建。用于录音纪要生成后用户确认保存时。',
+    properties: {
+      recordingId: stringProp('录音 id'),
+      minutes: stringProp('完整的会议纪要正文（Markdown）'),
+      noteId: stringProp('可选：保存到已有笔记的 id；留空则新建笔记。')
+    },
+    required: ['recordingId', 'minutes'],
+    async execute({ recordingId, minutes, noteId }) {
+      const data = await store.getBundle()
+      const recording = data.recordings.find((r) => r.id === recordingId)
+      if (!recording) throw new Error('录音不存在，可能已被删除。')
+      const cleanMinutes = String(minutes || '').trim()
+      if (!cleanMinutes) throw new Error('会议纪要内容不能为空。')
+      await store.updateRecording(recording.id, { minutes: cleanMinutes })
+      const updatedRecording = { ...recording, minutes: cleanMinutes }
+      const link = recordingLinkMarkdown(updatedRecording)
+      const block = recordingNoteBlock(updatedRecording, cleanMinutes, updatedRecording.transcript)
+      const names = categoryNames(data)
+      if (noteId) {
+        const note = data.notes.find((n) => n.id === noteId)
+        if (!note) throw new Error('目标笔记不存在，可能已被删除。')
+        if (String(note.content || '').includes(link)) {
+          return { ok: true, updated: false, noteId: note.id, title: note.title, message: '目标笔记已经包含这段录音的链接和内容。' }
+        }
+        const base = note.content || ''
+        const content = `${base}${base.trim() ? '\n\n' : ''}${block}`
+        const { note: saved } = await store.updateNote(note.id, { content })
+        return { ok: true, updated: true, noteId: saved.id, title: saved.title, note: noteSummary(saved, names.get(saved.categoryId)) }
+      }
+      const title = `${String(recording.title || '录音').replace(/[\[\]\r\n]+/g, ' ').trim() || '录音'} 会议纪要`
+      const existing = data.notes.find((n) => n.title === title && n.content === block)
+      if (existing) {
+        return { ok: true, created: false, noteId: existing.id, title: existing.title, note: noteSummary(existing, names.get(existing.categoryId)) }
+      }
+      const { note } = await store.createNote({ title, content: block, categoryId: '' })
+      await store.updateRecording(recording.id, { noteId: note.id })
+      return { ok: true, created: true, noteId: note.id, title: note.title, note: noteSummary(note, names.get(note.categoryId)) }
     }
   })
 
@@ -380,6 +441,7 @@ export function createTools(store, context) {
     appendNote,
     updateNoteMeta,
     listRecordings,
-    readRecording
+    readRecording,
+    saveRecordingMinutes
   ]
 }
