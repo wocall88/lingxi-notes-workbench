@@ -104,6 +104,25 @@ test('each ASR protocol keeps its own address and token', async () => {
   }
 })
 
+test('AI model selection is stored and cleared independently of ASR settings', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    let bundle = await store.getBundle()
+    assert.equal(bundle.settings.ai.model, null)
+    const saved = await store.updateAiSettings({ model: { provider: 'bisheng-enterprise', model: 'bisheng:9' } })
+    assert.deepEqual(saved.ai.model, { provider: 'bisheng-enterprise', model: 'bisheng:9' })
+    bundle = await store.getBundle()
+    assert.deepEqual(bundle.settings.ai.model, { provider: 'bisheng-enterprise', model: 'bisheng:9' })
+    assert.equal(bundle.settings.protocol, 'nano')
+    const cleared = await store.updateAiSettings({ model: null })
+    assert.equal(cleared.ai.model, null)
+    const invalid = await store.updateAiSettings({ model: { provider: '', model: 'x' } })
+    assert.equal(invalid.ai.model, null)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('AI tools list, search, read and create notes', async () => {
   const { dir, store } = await tempStore()
   try {

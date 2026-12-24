@@ -117,6 +117,11 @@ export function registerRoutes(ctx, store, asr, context) {
     return jsonResponse({ settings: await store.updateSettings(body.asr || body) })
   })
 
+  route('/settings/ai', 'POST', async (request) => {
+    const body = await readJson(request)
+    return jsonResponse({ settings: await store.updateAiSettings(body) })
+  })
+
   route('/export', 'GET', async () => {
     const data = await store.exportAll()
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')

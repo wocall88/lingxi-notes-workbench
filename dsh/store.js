@@ -48,6 +48,18 @@ function normalizeAsrSettings(raw = {}) {
   return merged
 }
 
+export function normalizeAiSettings(raw = {}) {
+  const model = raw && typeof raw === 'object' ? raw.model : null
+  if (!model || typeof model !== 'object') return { model: null }
+  const provider = typeof model.provider === 'string' ? model.provider.trim() : ''
+  const id = typeof model.model === 'string' ? model.model.trim() : ''
+  if (!provider || !id) return { model: null }
+  const out = { provider: asString(provider, 200), model: asString(id, 200) }
+  const effort = typeof model.reasoningEffort === 'string' ? model.reasoningEffort.trim() : ''
+  if (effort) out.reasoningEffort = asString(effort, 100)
+  return { model: out }
+}
+
 function clone(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value))
 }
@@ -86,11 +98,12 @@ export class NoteStore {
           notes: [],
           recordings: []
         }))
-        this.settings = await this.readJson(this.settingsFile, () => ({ asr: defaultAsrSettings() }))
+        this.settings = await this.readJson(this.settingsFile, () => ({ asr: defaultAsrSettings(), ai: { model: null } }))
         this.data.categories = Array.isArray(this.data.categories) ? this.data.categories : []
         this.data.notes = Array.isArray(this.data.notes) ? this.data.notes : []
         this.data.recordings = Array.isArray(this.data.recordings) ? this.data.recordings : []
         this.settings.asr = normalizeAsrSettings(this.settings.asr || {})
+        this.settings.ai = normalizeAiSettings(this.settings.ai || {})
         await this.writeJson(this.settingsFile, this.settings)
         // A recording still marked active from a previous process can no longer stream;
         // keep its audio on disk and let the user re-run transcription when ready.
@@ -171,7 +184,7 @@ export class NoteStore {
         tlsInsecure: Boolean(service.tlsInsecure)
       }
     }
-    return { ...rest, services: maskedServices }
+    return { ...rest, services: maskedServices, ai: clone(this.settings.ai) || { model: null } }
   }
 
   async getAsrSettings() {
@@ -219,6 +232,15 @@ export class NoteStore {
         tlsInsecure: patch.tlsInsecure
       })
       this.settings.asr = next
+      await this.saveSettings()
+      return this.maskedSettings()
+    })
+  }
+
+  async updateAiSettings(patch = {}) {
+    await this.ensureReady()
+    return this.enqueue(async () => {
+      this.settings.ai = normalizeAiSettings(patch)
       await this.saveSettings()
       return this.maskedSettings()
     })
