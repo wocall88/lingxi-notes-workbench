@@ -62,18 +62,187 @@ export function parseNanoItem(item) {
   return result
 }
 
-/** Merge one 2pass offline segment into the current committed string. */
+const TWO_PASS_SENTENCE_END = /[。！？!?]/
+const TWO_PASS_LEADING_PUNCT = /^[。，、；：？！,.;:?!]+/
+const TWO_PASS_CLAUSE_SPLIT = /[^，,；;、]+[，,；;、]?/g
+const TWO_PASS_LINE_SOFT_LIMIT = 36
+const TWO_PASS_LINE_PACK_LIMIT = 32
+
+/** Split one 2pass text range into readable lines at sentence ends, wrapping long clauses. */
+function packTwoPassSentence(text) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim()
+  if (!flat) return []
+  const sentences = []
+  let start = 0
+  for (let i = 0; i < flat.length; i++) {
+    if (TWO_PASS_SENTENCE_END.test(flat[i])) {
+      const sentence = flat.slice(start, i + 1).trim()
+      if (sentence) sentences.push(sentence)
+      start = i + 1
+    }
+  }
+  const tail = flat.slice(start).trim()
+  if (tail) sentences.push(tail)
+  const lines = []
+  const pushLine = (line) => {
+    const trimmed = String(line || '').trim()
+    if (!trimmed) return
+    if (/^[。，、；：？！,.;:?!]+$/.test(trimmed)) return
+    lines.push(trimmed)
+  }
+  for (const sentence of sentences) {
+    if (sentence.length <= TWO_PASS_LINE_SOFT_LIMIT) {
+      pushLine(sentence)
+      continue
+    }
+    const clauses = sentence.match(TWO_PASS_CLAUSE_SPLIT) || [sentence]
+    let current = ''
+    for (const rawClause of clauses) {
+      const clause = rawClause.trim()
+      if (!clause) continue
+      if (current && (current + clause).length > TWO_PASS_LINE_PACK_LIMIT) {
+        pushLine(current)
+        current = clause
+      } else {
+        current += clause
+      }
+    }
+    pushLine(current)
+  }
+  return lines
+}
+
+function normalizeTwoPassLines(text) {
+  const lines = []
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.replace(/\s+/g, ' ').trim()
+    if (!line) continue
+    lines.push(...packTwoPassSentence(line))
+  }
+  return lines
+}
+
+/** Reformat a saved 2pass transcript into readable lines (used for older single-line data). */
+export function formatTwoPassTranscript(raw) {
+  return normalizeTwoPassLines(raw).join('\n')
+}
+
+/**
+ * Append formatted lines from a new range. A leading comma/period is kept at
+ * the end of the previous line so no recognized punctuation is lost or left
+ * dangling at the start of a line.
+ */
+function appendTwoPassLines(priorLines, lines) {
+  const out = [...priorLines]
+  const tail = [...lines]
+  if (!out.length) return tail
+  if (!tail.length) return out
+  const match = tail[0].match(TWO_PASS_LEADING_PUNCT)
+  if (match) {
+    out[out.length - 1] += match[0]
+    const rest = tail[0].slice(match[0].length).trim()
+    if (rest) tail[0] = rest
+    else tail.shift()
+  }
+  return [...out, ...tail]
+}
+
+function appendTwoPassAddition(lines, addition, { continueLine = false } = {}) {
+  const out = [...lines]
+  let content = String(addition || '').replace(/\s+/g, ' ').trim()
+  if (!content) return out
+  const match = content.match(TWO_PASS_LEADING_PUNCT)
+  if (match && out.length) {
+    out[out.length - 1] += match[0]
+    content = content.slice(match[0].length).trim()
+    continueLine = false
+  }
+  if (!content) return out
+  const parts = packTwoPassSentence(content)
+  if (!out.length) return parts
+  if (continueLine && !TWO_PASS_SENTENCE_END.test(out[out.length - 1].slice(-1))) {
+    const first = parts.shift()
+    if (first) out[out.length - 1] += first
+  }
+  return [...out, ...parts]
+}
+
+/** Join two 2pass transcript ranges, removing a repeated overlap and keeping line breaks. */
+export function joinTwoPassTranscripts(prior, fresh) {
+  const priorLines = normalizeTwoPassLines(prior)
+  const freshLines = normalizeTwoPassLines(fresh)
+  if (!freshLines.length) return priorLines.join('\n')
+  if (!priorLines.length) return freshLines.join('\n')
+  const flatPrior = priorLines.join('')
+  const flatFresh = freshLines.join('')
+  if (!flatFresh) return priorLines.join('\n')
+  if (flatPrior.endsWith(flatFresh)) return priorLines.join('\n')
+  let skip = 0
+  if (flatFresh.startsWith(flatPrior)) skip = flatPrior.length
+  else {
+    const max = Math.min(flatPrior.length, flatFresh.length, 200)
+    for (let len = max; len >= 4; len--) {
+      if (flatPrior.endsWith(flatFresh.slice(0, len))) {
+        skip = len
+        break
+      }
+    }
+  }
+  if (skip >= flatFresh.length) return priorLines.join('\n')
+  let idx = 0
+  let offset = 0
+  let remainder = skip
+  while (idx < freshLines.length && remainder > 0) {
+    const line = freshLines[idx]
+    if (remainder >= line.length) {
+      remainder -= line.length
+      idx += 1
+    } else {
+      offset = remainder
+      remainder = 0
+    }
+  }
+  const out = [...priorLines]
+  if (offset > 0) {
+    const continuation = freshLines[idx].slice(offset).trim()
+    if (continuation) {
+      if (skip > 0 && !TWO_PASS_SENTENCE_END.test(out[out.length - 1].slice(-1))) {
+        const parts = packTwoPassSentence(continuation)
+        const first = parts.shift()
+        if (first) out[out.length - 1] += first
+        out.push(...parts)
+      } else {
+        const appended = appendTwoPassLines(out, packTwoPassSentence(continuation))
+        out.length = 0
+        out.push(...appended)
+      }
+    }
+    out.push(...freshLines.slice(idx + 1))
+    return out.join('\n')
+  }
+  return appendTwoPassLines(out, freshLines.slice(idx)).join('\n')
+}
+
+/** Merge one 2pass offline segment into the current committed transcript. */
 export function mergeTwoPassOffline(committed, raw) {
   const text = cleanText(raw)
   if (!text) return committed
-  if (!committed) return text
-  if (committed === text || committed.endsWith(text)) return committed
-  if (text.startsWith(committed)) return text
-  const max = Math.min(committed.length, text.length, 200)
-  for (let len = max; len >= 4; len--) {
-    if (committed.endsWith(text.slice(0, len))) return committed + text.slice(len)
+  const lines = normalizeTwoPassLines(committed)
+  if (!lines.length) return packTwoPassSentence(text).join('\n')
+  const flatCommitted = lines.join('')
+  if (text === flatCommitted || flatCommitted.endsWith(text)) return lines.join('\n')
+  if (text.startsWith(flatCommitted)) {
+    const extra = text.slice(flatCommitted.length)
+    return extra ? appendTwoPassAddition(lines, extra, { continueLine: true }).join('\n') : lines.join('\n')
   }
-  return committed + text
+  const max = Math.min(flatCommitted.length, text.length, 200)
+  for (let len = max; len >= 4; len--) {
+    if (flatCommitted.endsWith(text.slice(0, len))) {
+      const extra = text.slice(len)
+      return extra ? appendTwoPassAddition(lines, extra, { continueLine: true }).join('\n') : lines.join('\n')
+    }
+  }
+  return appendTwoPassAddition(lines, text).join('\n')
 }
 
 /** Join two text ranges while removing a short overlapping suffix/prefix. */
@@ -433,7 +602,7 @@ export class AsrManager {
         .join('\n')
         .trim()
     }
-    return joinOverlap(session.baseText, session.committed).trim()
+    return joinTwoPassTranscripts(session.baseText, session.committed).trim()
   }
 
   finalTranscript(session) {
@@ -442,7 +611,7 @@ export class AsrManager {
     if (!session.priorTranscript) return fresh
     return session.protocol === 'nano'
       ? joinNanoTranscripts(session.priorTranscript, fresh)
-      : joinOverlap(session.priorTranscript, fresh)
+      : joinTwoPassTranscripts(session.priorTranscript, fresh)
   }
 
   currentTranscript(session) {
@@ -501,7 +670,7 @@ export class AsrManager {
       session.sentOffset = target
       session.ackOffset = Math.max(session.ackOffset, Math.min(session.bytesWritten, target))
     } else {
-      session.baseText = joinOverlap(session.baseText, session.committed)
+      session.baseText = joinTwoPassTranscripts(session.baseText, session.committed)
       session.committed = ''
       session.online = ''
       const lower = Math.max(session.streamStartOffset, session.connStartOffset)

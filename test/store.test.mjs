@@ -272,3 +272,31 @@ test('updating recording minutes stores them on the recording without touching n
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
+
+test('legacy single-line 2pass transcripts gain readable line breaks when loaded', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-2pass-legacy-'))
+  try {
+    const legacy = '你好你好啊，将关联到当前笔记录音保存的录音库，可在顶部录音库中，统一插看插入或读取等会议纪要，录音质量，说明本录音长为2分23 秒今天开门红呱呱叫，呱呱叫，看起来更像是产品功能演示和系统提示语'
+    const base = { noteId: '', createdAt: new Date().toISOString(), durationMs: 1000, minutes: '', partial: '', status: 'done', needsTranscribe: false, error: '', hasAudio: true, transcribeOffset: 0 }
+    await fs.writeFile(path.join(dir, 'data.json'), JSON.stringify({
+      version: 1,
+      categories: [],
+      notes: [],
+      recordings: [
+        { ...base, id: 'rec_legacy', title: '旧录音', protocol: '2pass', transcript: legacy },
+        { ...base, id: 'rec_nano', title: 'Nano', protocol: 'nano', transcript: '发言人1：你好。' }
+      ]
+    }))
+    const store = new NoteStore(dir)
+    await store.ensureReady()
+    assert.equal((await store.getRecording('rec_legacy')).transcript, [
+      '你好你好啊，将关联到当前笔记录音保存的录音库，可在顶部录音库中，',
+      '统一插看插入或读取等会议纪要，录音质量，',
+      '说明本录音长为2分23 秒今天开门红呱呱叫，呱呱叫，',
+      '看起来更像是产品功能演示和系统提示语'
+    ].join('\n'))
+    assert.equal((await store.getRecording('rec_nano')).transcript, '发言人1：你好。')
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})

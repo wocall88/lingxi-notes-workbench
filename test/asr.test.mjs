@@ -583,7 +583,7 @@ test('2pass supplementary transcription finishes cleanly with the default protoc
     await env.manager.transcribe(recording.id)
     assert.ok(await waitFor(async () => (await env.manager.getState(recording.id)).status === 'done', 5000), '2pass 补转写应能发送结束信号并完成')
     const state = await env.manager.getState(recording.id)
-    assert.equal(state.transcript, `${Array.from({ length: 50 }, (_, i) => `内容${i}。`).join('')}结束。`)
+    assert.equal(state.transcript, [...Array.from({ length: 50 }, (_, i) => `内容${i}。`), '结束。'].join('\n'))
     assert.equal(state.needsTranscribe, false)
     assert.equal(state.transcript.split('结束。').length, 2)
   } finally {
@@ -621,7 +621,7 @@ test('2pass bare is_final message ends the session immediately', async () => {
     await env.manager.stop(id)
     assert.ok(await waitFor(async () => (await env.manager.getState(id)).status === 'done', 3000), '收到 is_final 后应立即完成，不应等到 20 秒超时')
     const state = await env.manager.getState(id)
-    assert.equal(state.transcript, Array.from({ length: 10 }, (_, i) => `内容${i}。`).join(''))
+    assert.equal(state.transcript, Array.from({ length: 10 }, (_, i) => `内容${i}。`).join('\n'))
     assert.ok(Date.now() - t0 < 3000)
   } finally {
     await cleanup(env)
@@ -676,7 +676,7 @@ test('2pass interruption resumes from the server end_time checkpoint instead of 
     await env.manager.transcribe(recording.id)
     assert.ok(await waitFor(async () => (await env.manager.getState(recording.id)).status === 'done', 8000), '断线后应从断点续传并完成')
     const state = await env.manager.getState(recording.id)
-    assert.equal(state.transcript, Array.from({ length: 40 }, (_, i) => `第${i}段。`).join(''))
+    assert.equal(state.transcript, Array.from({ length: 40 }, (_, i) => `第${i}段。`).join('\n'))
     assert.ok(connFrames.length >= 2)
     assert.equal(connFrames[0][0], 0)
     assert.ok(connFrames[1][0] > 0, '续传不应从第 0 帧重新开始')

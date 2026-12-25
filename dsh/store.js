@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_ASR_SERVICES } from './defaults.js'
+import { formatTwoPassTranscript } from './asr.js'
 
 const DATA_VERSION = 1
 const ACTIVE_RECORDING_STATUSES = new Set([
@@ -110,6 +111,15 @@ export class NoteStore {
         let changed = false
         for (const rec of this.data.recordings) {
           if (typeof rec.minutes !== 'string') rec.minutes = ''
+          // Older 2pass transcripts were stored as one continuous line; add
+          // readable line breaks without changing the recognized text.
+          if (rec.protocol === '2pass' && typeof rec.transcript === 'string' && rec.transcript && !rec.transcript.includes('\n')) {
+            const formatted = formatTwoPassTranscript(rec.transcript)
+            if (formatted && formatted !== rec.transcript) {
+              rec.transcript = formatted
+              changed = true
+            }
+          }
           if (ACTIVE_RECORDING_STATUSES.has(rec.status)) {
             rec.status = 'recorded'
             rec.partial = ''
