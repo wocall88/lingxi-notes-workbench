@@ -546,3 +546,47 @@ test('starting a new recording suspends background transcription and resumes it 
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
+
+test('2pass supplementary transcription finishes cleanly with the default protocol', async () => {
+  const env = await setup('2pass', (socket) => {
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        let message
+        try { message = JSON.parse(data.toString()) } catch { return }
+        if (message.is_speaking === false) {
+          socket.send(JSON.stringify({ mode: '2pass-offline', text: '结束。', is_final: true }))
+        }
+        return
+      }
+      const frame = data
+      if (frame.length < 4) return
+      const marker = frame.readUInt32LE(0)
+      socket.send(JSON.stringify({ mode: '2pass-online', text: `内容${marker}`, is_final: false }))
+      socket.send(JSON.stringify({ mode: '2pass-offline', text: `内容${marker}。`, is_final: false }))
+    })
+  }, { retryDelayMs: 40, stopConnectTimeoutMs: 300, finalizeTimeoutMs: 400 })
+  try {
+    const { recording } = await env.store.createRecording({ title: '2pass 补转写', protocol: '2pass' })
+    const frames = []
+    for (let i = 0; i < 50; i++) {
+      const frame = Buffer.alloc(1920)
+      frame.writeUInt32LE(i, 0)
+      frames.push(frame)
+    }
+    await fs.writeFile(env.store.pcmPath(recording.id), Buffer.concat(frames))
+    await env.store.updateRecording(recording.id, {
+      status: 'recorded',
+      needsTranscribe: true,
+      hasAudio: true,
+      durationMs: 50 * 60
+    })
+    await env.manager.transcribe(recording.id)
+    assert.ok(await waitFor(async () => (await env.manager.getState(recording.id)).status === 'done', 5000), '2pass 补转写应能发送结束信号并完成')
+    const state = await env.manager.getState(recording.id)
+    assert.equal(state.transcript, `${Array.from({ length: 50 }, (_, i) => `内容${i}。`).join('')}结束。`)
+    assert.equal(state.needsTranscribe, false)
+    assert.equal(state.transcript.split('结束。').length, 2)
+  } finally {
+    await cleanup(env)
+  }
+})

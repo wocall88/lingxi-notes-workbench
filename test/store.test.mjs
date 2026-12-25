@@ -61,6 +61,7 @@ test('deleting a category keeps notes as uncategorized', async () => {
 test('settings mask the token and allow updating or clearing it', async () => {
   const { dir, store } = await tempStore()
   try {
+    await store.updateSettings({ protocol: 'nano' })
     let masked = await store.updateSettings({ url: 'wss://host:10095/', token: 'secret-token' })
     assert.equal(masked.services.nano.token, undefined)
     assert.equal(masked.services.nano.tokenConfigured, true)
@@ -72,6 +73,33 @@ test('settings mask the token and allow updating or clearing it', async () => {
     assert.equal((await store.getAsrSettings()).token, '')
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('default ASR protocol is FunASR 2pass and explicit nano is preserved', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    let bundle = await store.getBundle()
+    assert.equal(bundle.settings.protocol, '2pass')
+    assert.equal((await store.getAsrSettings()).protocol, '2pass')
+    await store.updateSettings({ protocol: 'nano' })
+    assert.equal((await store.getAsrSettings()).protocol, 'nano')
+    bundle = await store.getBundle()
+    assert.equal(bundle.settings.protocol, 'nano')
+    await store.updateSettings({ protocol: '2pass' })
+    assert.equal((await store.getAsrSettings()).protocol, '2pass')
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+  // Older settings without a protocol field fall back to the new default.
+  const legacyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-legacy-settings-'))
+  try {
+    await fs.writeFile(path.join(legacyDir, 'settings.json'), JSON.stringify({ asr: {} }))
+    const legacy = new NoteStore(legacyDir)
+    await legacy.ensureReady()
+    assert.equal((await legacy.getAsrSettings()).protocol, '2pass')
+  } finally {
+    await fs.rm(legacyDir, { recursive: true, force: true })
   }
 })
 
@@ -113,7 +141,7 @@ test('AI model selection is stored and cleared independently of ASR settings', a
     assert.deepEqual(saved.ai.model, { provider: 'bisheng-enterprise', model: 'bisheng:9' })
     bundle = await store.getBundle()
     assert.deepEqual(bundle.settings.ai.model, { provider: 'bisheng-enterprise', model: 'bisheng:9' })
-    assert.equal(bundle.settings.protocol, 'nano')
+    assert.equal(bundle.settings.protocol, '2pass')
     const cleared = await store.updateAiSettings({ model: null })
     assert.equal(cleared.ai.model, null)
     const invalid = await store.updateAiSettings({ model: { provider: '', model: 'x' } })

@@ -14,7 +14,7 @@ const newId = (prefix) => `${prefix}_${randomUUID().replace(/-/g, '')}`
 
 export function defaultAsrSettings() {
   return {
-    protocol: 'nano',
+    protocol: '2pass',
     services: {
       nano: { ...DEFAULT_ASR_SERVICES.nano },
       '2pass': { ...DEFAULT_ASR_SERVICES['2pass'] }
@@ -30,7 +30,7 @@ export function defaultAsrSettings() {
 function normalizeAsrSettings(raw = {}) {
   const base = defaultAsrSettings()
   const merged = { ...base, ...(raw || {}) }
-  merged.protocol = raw?.protocol === '2pass' ? '2pass' : 'nano'
+  merged.protocol = raw?.protocol === 'nano' ? 'nano' : '2pass'
   merged.services = {
     nano: { ...base.services.nano, ...(raw?.services?.nano || {}) },
     '2pass': { ...base.services['2pass'], ...(raw?.services?.['2pass'] || {}) }
