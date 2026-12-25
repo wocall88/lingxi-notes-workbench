@@ -6,7 +6,7 @@ import { DEFAULT_ASR_SERVICES } from './defaults.js'
 const DATA_VERSION = 1
 const ACTIVE_RECORDING_STATUSES = new Set([
   'recording', 'connecting', 'live', 'reconnecting', 'recording-local',
-  'finalizing', 'transcribing', 'transcribe-waiting'
+  'finalizing', 'transcribing', 'transcribe-waiting', 'transcribe-paused'
 ])
 
 const nowIso = () => new Date().toISOString()
@@ -364,7 +364,8 @@ export class NoteStore {
         needsTranscribe: false,
         error: '',
         protocol: input.protocol === '2pass' ? '2pass' : 'nano',
-        hasAudio: false
+        hasAudio: false,
+        transcribeOffset: 0
       }
       this.data.recordings.push(recording)
       await fs.writeFile(this.pcmPath(recording.id), Buffer.alloc(0), { mode: 0o600 })
@@ -388,6 +389,9 @@ export class NoteStore {
         rec.noteId = patch.noteId === '' || this.data.notes.some((n) => n.id === patch.noteId) ? patch.noteId : rec.noteId
       }
       if (typeof patch.needsTranscribe === 'boolean') rec.needsTranscribe = patch.needsTranscribe
+      if (patch.transcribeOffset !== undefined) {
+        rec.transcribeOffset = Math.max(0, Math.round(asNumber(patch.transcribeOffset, rec.transcribeOffset || 0, 0, 1e12)))
+      }
       if (patch.durationMs !== undefined) rec.durationMs = Math.max(0, Math.round(asNumber(patch.durationMs, rec.durationMs, 0, 1e12)))
       if (typeof patch.hasAudio === 'boolean') rec.hasAudio = patch.hasAudio
       await this.saveData()
@@ -494,7 +498,8 @@ export class NoteStore {
           needsTranscribe: false,
           error: '',
           protocol: raw.protocol === '2pass' ? '2pass' : 'nano',
-          hasAudio: false
+          hasAudio: false,
+          transcribeOffset: 0
         })
         summary.recordingsAdded++
       }

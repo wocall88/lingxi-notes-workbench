@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  cleanText, nanoSentences, parseNanoItem, mergeTwoPassOffline, joinOverlap, buildAsrUrl
+  cleanText, nanoSentences, parseNanoItem, mergeTwoPassOffline, joinOverlap, joinNanoTranscripts, buildAsrUrl
 } from '../dsh/asr.js'
 
 test('cleanText removes model markers and duplicate punctuation', () => {
@@ -52,6 +52,16 @@ test('joinOverlap joins reconnect ranges without repeating the overlap', () => {
   // Long overlapping ranges (more than the old 40-char limit) also merge cleanly.
   const longTail = '这是一段很长的已经识别过的文字用来验证重连边界不会重复追加内容第二句'
   assert.equal(joinOverlap(longTail, `已经识别过的文字用来验证重连边界不会重复追加内容第二句${'和后续内容'.repeat(12)}`), `${longTail}${'和后续内容'.repeat(12)}`)
+})
+
+test('joinNanoTranscripts keeps prior lines and drops a repeated boundary line', () => {
+  assert.equal(joinNanoTranscripts('发言人1：第一句。', '发言人1：第二句。'), '发言人1：第一句。\n发言人1：第二句。')
+  assert.equal(
+    joinNanoTranscripts('发言人1：第一句。\n发言人1：第二句。', '发言人1：第二句。\n发言人1：第三句。'),
+    '发言人1：第一句。\n发言人1：第二句。\n发言人1：第三句。'
+  )
+  assert.equal(joinNanoTranscripts('', '发言人1：第一句。'), '发言人1：第一句。')
+  assert.equal(joinNanoTranscripts('发言人1：第一句。', ''), '发言人1：第一句。')
 })
 
 test('buildAsrUrl keeps existing token and sets configured token', () => {

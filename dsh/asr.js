@@ -89,6 +89,32 @@ export function joinOverlap(a, b) {
   return a + b
 }
 
+/** Join two nano-protocol transcript ranges without repeating boundary lines. */
+export function joinNanoTranscripts(prior, fresh) {
+  if (!prior) return fresh || ''
+  if (!fresh) return prior
+  const priorLines = prior.split('\n').map((line) => line.trim()).filter(Boolean)
+  const freshLines = fresh.split('\n').map((line) => line.trim()).filter(Boolean)
+  if (!priorLines.length) return freshLines.join('\n')
+  if (!freshLines.length) return priorLines.join('\n')
+  let skip = 0
+  const max = Math.min(priorLines.length, freshLines.length, 20)
+  for (let len = max; len >= 1; len--) {
+    let match = true
+    for (let i = 0; i < len; i++) {
+      if (priorLines[priorLines.length - len + i] !== freshLines[i]) {
+        match = false
+        break
+      }
+    }
+    if (match) {
+      skip = len
+      break
+    }
+  }
+  return [...priorLines, ...freshLines.slice(skip)].join('\n')
+}
+
 export function buildAsrUrl(url, token) {
   const parsed = new URL(url)
   if (!/^wss?:$/.test(parsed.protocol)) throw new Error('语音识别地址必须以 wss:// 或 ws:// 开头。')
@@ -126,6 +152,8 @@ export class AsrManager {
   constructor(store, options = {}) {
     this.store = store
     this.retryDelayMs = Number.isFinite(options.retryDelayMs) ? Math.max(10, options.retryDelayMs) : RETRY_DELAY_MS
+    this.finalizeTimeoutMs = Number.isFinite(options.finalizeTimeoutMs) ? Math.max(10, options.finalizeTimeoutMs) : FINALIZE_TIMEOUT_MS
+    this.stopConnectTimeoutMs = Number.isFinite(options.stopConnectTimeoutMs) ? Math.max(10, options.stopConnectTimeoutMs) : STOP_CONNECT_TIMEOUT_MS
     this.sessions = new Map()
     this.persistTimers = new Map()
     this.disposed = false
@@ -143,6 +171,8 @@ export class AsrManager {
     })
     const session = this.buildSession(recording, settings, 'recording')
     this.sessions.set(session.id, session)
+    // A live recording always takes priority over background transcription.
+    await this.suspendTranscriptions(session.id)
     if (settings.url) this.connect(session)
     else session.status = 'recording-local'
     this.schedulePersist(session, 0)
@@ -152,7 +182,8 @@ export class AsrManager {
   async continueRecording(id) {
     await this.store.ensureReady()
     const running = this.sessions.get(id)
-    if (running && !running.finalized) return this.snapshot(running)
+    if (running && !running.finalized && running.phase === 'recording') return this.snapshot(running)
+    if (running && !running.finalized) await this.releaseTranscription(running)
     const recording = await this.store.getRecording(id)
     if (!recording) throw new Error('录音不存在。')
     let size = 0
@@ -161,17 +192,21 @@ export class AsrManager {
     } catch {}
     if (!size) throw new Error('这段录音没有音频文件（可能来自导入数据），无法继续录音，请开始新录音。')
     const settings = await this.store.getAsrSettings()
+    const checkpoint = this.checkpointOf(recording, size)
     const session = this.buildSession(recording, settings, 'recording')
     session.bytesWritten = size
-    session.sentOffset = size
-    session.streamStartOffset = size
-    session.lastOfflineSentOffset = size
+    session.sentOffset = checkpoint.offset
+    session.ackOffset = checkpoint.offset
+    session.streamStartOffset = checkpoint.offset
+    session.lastOfflineSentOffset = checkpoint.offset
+    session.connStartOffset = checkpoint.offset
     session.continuation = true
-    session.priorTranscript = recording.transcript || ''
+    session.priorTranscript = checkpoint.prior
     session.title = recording.title || ''
-    session.needsTranscribe = false
+    session.needsTranscribe = Boolean(recording.needsTranscribe)
     session.status = settings.url ? 'connecting' : 'recording-local'
     this.sessions.set(id, session)
+    await this.suspendTranscriptions(id)
     this.schedulePersist(session, 0)
     if (settings.url) this.connect(session)
     return this.snapshot(session)
@@ -225,7 +260,7 @@ export class AsrManager {
         if (!session.finalized) {
           void this.finalizeIncomplete(session, '语音识别暂时连接不上，录音已保存在本机，可稍后补转写。')
         }
-      }, STOP_CONNECT_TIMEOUT_MS)
+      }, this.stopConnectTimeoutMs)
     }
     return this.snapshot(session)
   }
@@ -247,14 +282,38 @@ export class AsrManager {
     }
     if (size <= 0) throw new Error('这段录音没有音频内容，无法补转写。')
 
+    const checkpoint = this.checkpointOf(recording, size)
+    if (checkpoint.offset >= size && checkpoint.prior) {
+      // Everything already has recognized text; nothing left to send.
+      await this.store.updateRecording(id, {
+        status: 'done',
+        needsTranscribe: false,
+        error: '',
+        partial: '',
+        transcribeOffset: size
+      })
+      return this.getState(id)
+    }
+
     const session = this.buildSession(recording, settings, 'transcribing')
     session.bytesWritten = size
-    session.sentOffset = 0
+    session.sentOffset = checkpoint.offset
+    session.ackOffset = checkpoint.offset
+    session.streamStartOffset = checkpoint.offset
+    session.lastOfflineSentOffset = checkpoint.offset
+    session.connStartOffset = checkpoint.offset
+    session.priorTranscript = checkpoint.prior
     session.previousTranscript = recording.transcript || ''
     session.status = 'transcribing'
     session.needsTranscribe = true
     this.sessions.set(id, session)
     this.schedulePersist(session, 0)
+    if (this.hasActiveRecording(id)) {
+      // Background transcription must not compete with the live recording.
+      await this.suspendSession(session)
+      session.error = ''
+      return this.snapshot(session)
+    }
     this.connect(session)
     return this.snapshot(session)
   }
@@ -278,7 +337,8 @@ export class AsrManager {
       ended: true,
       protocol: rec.protocol,
       hasAudio: Boolean(rec.hasAudio),
-      bytesWritten: Math.round((rec.durationMs || 0) * BYTES_PER_MS)
+      bytesWritten: Math.round((rec.durationMs || 0) * BYTES_PER_MS),
+      transcribeOffset: Number(rec.transcribeOffset) || 0
     }
   }
 
@@ -316,6 +376,7 @@ export class AsrManager {
       pcmPath: this.store.pcmPath(recording.id),
       bytesWritten: 0,
       sentOffset: 0,
+      ackOffset: 0,
       lastOfflineSentOffset: 0,
       baseText: '',
       committed: '',
@@ -333,6 +394,7 @@ export class AsrManager {
       stopping: false,
       finishedSent: false,
       finalized: false,
+      suspended: false,
       needsTranscribe: false,
       error: '',
       ws: null,
@@ -359,22 +421,28 @@ export class AsrManager {
       ended: Boolean(session.finalized),
       protocol: session.protocol,
       hasAudio: session.bytesWritten > 0,
-      bytesWritten: session.bytesWritten
+      bytesWritten: session.bytesWritten,
+      transcribeOffset: Math.min(session.bytesWritten, Math.max(0, Math.round(session.ackOffset || 0)))
     }
   }
 
-  finalTranscript(session) {
+  freshTranscript(session) {
     if (session.protocol === 'nano') {
-      const fresh = session.nanoSentences
+      return session.nanoSentences
         .map((seg) => `${speakerLabel(seg.spk)}${seg.text}`)
         .join('\n')
         .trim()
-      if (!fresh) return session.priorTranscript || ''
-      return session.priorTranscript ? `${session.priorTranscript}\n${fresh}` : fresh
     }
-    const fresh = joinOverlap(session.baseText, session.committed).trim()
+    return joinOverlap(session.baseText, session.committed).trim()
+  }
+
+  finalTranscript(session) {
+    const fresh = this.freshTranscript(session)
     if (!fresh) return session.priorTranscript || ''
-    return session.priorTranscript ? joinOverlap(session.priorTranscript, fresh) : fresh
+    if (!session.priorTranscript) return fresh
+    return session.protocol === 'nano'
+      ? joinNanoTranscripts(session.priorTranscript, fresh)
+      : joinOverlap(session.priorTranscript, fresh)
   }
 
   currentTranscript(session) {
@@ -395,10 +463,125 @@ export class AsrManager {
     } catch {}
   }
 
+  checkpointOf(recording, size) {
+    const text = typeof recording.transcript === 'string' ? recording.transcript : ''
+    const stored = Number(recording.transcribeOffset)
+    const valid = Number.isFinite(stored) && stored > 0 && stored <= size
+    if (recording.needsTranscribe) {
+      // Interrupted recognition: only resume when we both have text and a
+      // checkpoint that ends inside this audio file.
+      if (text && valid) return { offset: stored, prior: text }
+      return { offset: 0, prior: '' }
+    }
+    // Normally finished recording: the existing transcript covers all audio.
+    if (valid) return { offset: stored, prior: text }
+    return { offset: size, prior: text }
+  }
+
+  hasActiveRecording(exceptId = '') {
+    for (const session of this.sessions.values()) {
+      if (session.id === exceptId || session.finalized) continue
+      if (session.phase === 'recording') return true
+    }
+    return false
+  }
+
+  /** Roll the send cursor back to audio that the current connection acknowledged. */
+  rollbackToAcknowledged(session) {
+    if (session.protocol === 'nano') {
+      let lastEnd
+      for (let i = session.connSentenceStart; i < session.nanoSentences.length; i++) {
+        const seg = session.nanoSentences[i]
+        if (typeof seg.end === 'number' && (lastEnd === undefined || seg.end > lastEnd)) lastEnd = seg.end
+      }
+      const boundary = lastEnd === undefined
+        ? session.connStartOffset
+        : Math.floor(lastEnd * BYTES_PER_MS / 2) * 2
+      const target = Math.max(session.connStartOffset, Math.min(session.sentOffset, boundary))
+      session.sentOffset = target
+      session.ackOffset = Math.max(session.ackOffset, Math.min(session.bytesWritten, target))
+    } else {
+      session.baseText = joinOverlap(session.baseText, session.committed)
+      session.committed = ''
+      session.online = ''
+      const lower = Math.max(session.streamStartOffset, session.connStartOffset)
+      const target = Math.max(lower, Math.min(session.sentOffset, session.lastOfflineSentOffset))
+      session.sentOffset = target
+      session.ackOffset = Math.max(session.ackOffset, Math.min(session.bytesWritten, target))
+    }
+  }
+
+  clearTimers(session) {
+    for (const key of ['retryTimer', 'pumpTimer', 'finalWaitTimer', 'stopConnectTimer']) {
+      if (session[key]) {
+        clearTimeout(session[key])
+        clearInterval(session[key])
+        session[key] = null
+      }
+    }
+  }
+
+  async suspendTranscriptions(exceptId = '') {
+    for (const session of [...this.sessions.values()]) {
+      if (session.id === exceptId || session.finalized || session.phase !== 'transcribing') continue
+      if (session.status === 'transcribe-paused') continue
+      await this.suspendSession(session)
+    }
+  }
+
+  async suspendSession(session) {
+    if (session.finalized) return
+    this.rollbackToAcknowledged(session)
+    const ws = session.ws
+    session.ws = null
+    session.connecting = false
+    session.finishedSent = false
+    session.partial = ''
+    session.suspended = true
+    session.status = 'transcribe-paused'
+    session.error = ''
+    this.clearTimers(session)
+    if (ws) { try { ws.terminate() } catch {} }
+    await this.persistNow(session)
+  }
+
+  async releaseTranscription(session) {
+    if (session.finalized) return
+    this.rollbackToAcknowledged(session)
+    const ws = session.ws
+    session.ws = null
+    session.connecting = false
+    session.finishedSent = false
+    session.partial = ''
+    session.suspended = false
+    session.status = 'recorded'
+    session.needsTranscribe = true
+    session.error = ''
+    this.clearTimers(session)
+    if (ws) { try { ws.terminate() } catch {} }
+    await this.persistNow(session)
+    this.sessions.delete(session.id)
+  }
+
+  async resumeSuspendedTranscriptions() {
+    if (this.disposed || this.hasActiveRecording()) return
+    for (const session of this.sessions.values()) {
+      if (session.finalized || session.phase !== 'transcribing' || !session.suspended) continue
+      session.suspended = false
+      session.status = 'transcribing'
+      session.error = ''
+      session.retryCount = 0
+      session.finishedSent = false
+      this.schedulePersist(session, 0)
+      this.connect(session)
+      return
+    }
+  }
+
   // ---- websocket connection --------------------------------------------
 
   connect(session) {
-    if (this.disposed || session.finalized || session.connecting || session.ws) return
+    if (this.disposed || session.finalized || session.suspended || session.connecting || session.ws) return
     if (!session.settings.url) return
     let url
     try {
@@ -518,13 +701,18 @@ export class AsrManager {
     let fd
     try {
       fd = fs.openSync(session.pcmPath, 'r')
-      while (budget-- > 0 && session.sentOffset + frameBytes <= session.bytesWritten) {
+      while (budget-- > 0 && session.sentOffset < session.bytesWritten) {
         if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) break
-        const buf = Buffer.allocUnsafe(frameBytes)
-        const read = fs.readSync(fd, buf, 0, frameBytes, session.sentOffset)
-        if (read < frameBytes) break
+        const remaining = session.bytesWritten - session.sentOffset
+        const size = Math.min(frameBytes, remaining)
+        // Live recording keeps the frame cadence and waits for a full frame;
+        // finishing a transcription (or a stopped recording) may flush a tail.
+        if (size < frameBytes && session.phase !== 'transcribing' && !session.stopping) break
+        const buf = Buffer.allocUnsafe(size)
+        const read = fs.readSync(fd, buf, 0, size, session.sentOffset)
+        if (read < size) break
         ws.send(buf, { binary: true })
-        session.sentOffset += frameBytes
+        session.sentOffset += size
       }
     } catch (error) {
       session.error = friendlyError(error)
@@ -533,6 +721,11 @@ export class AsrManager {
       if (fd !== undefined) {
         try { fs.closeSync(fd) } catch {}
       }
+    }
+    if (session.phase === 'transcribing' && !session.stopping && session.sentOffset >= session.bytesWritten) {
+      // All audio of a background / resumed transcription has been sent:
+      // finish the stream so the server can emit its final result.
+      session.stopping = true
     }
     if (session.stopping && session.sentOffset >= session.bytesWritten) {
       this.sendFinish(session, ws)
@@ -551,7 +744,7 @@ export class AsrManager {
     if (session.finalWaitTimer) clearTimeout(session.finalWaitTimer)
     session.finalWaitTimer = setTimeout(() => {
       if (!session.finalized) void this.finalizeOnTimeout(session)
-    }, FINALIZE_TIMEOUT_MS)
+    }, this.finalizeTimeoutMs)
   }
 
   handleMessage(session, data) {
@@ -596,6 +789,10 @@ export class AsrManager {
         }
         session.nanoKeys.add(key)
         session.nanoSentences.push(item)
+        if (typeof item.end === 'number') {
+          const ack = Math.floor(item.end * BYTES_PER_MS / 2) * 2
+          session.ackOffset = Math.max(session.ackOffset, Math.min(session.bytesWritten, session.sentOffset, ack))
+        }
         changed = true
       }
       if (message && typeof message === 'object' && !Array.isArray(message)) {
@@ -627,6 +824,7 @@ export class AsrManager {
       session.online = ''
       session.partial = ''
       session.lastOfflineSentOffset = session.sentOffset
+      session.ackOffset = Math.max(session.ackOffset, Math.min(session.bytesWritten, session.sentOffset))
       this.schedulePersist(session, 700)
       if (session.stopping && (message.is_final === true || message.is_final === undefined)) {
         void this.completeFinal(session)
@@ -649,26 +847,10 @@ export class AsrManager {
     if (session.finalized || this.disposed) return
     session.partial = ''
 
-    if (session.protocol === 'nano') {
-      // Only sentences from the current connection describe what this
-      // connection's server actually acknowledged. Re-send from the end of the
-      // last acknowledged sentence, never from an older connection's timebase.
-      let lastEnd
-      for (let i = session.connSentenceStart; i < session.nanoSentences.length; i++) {
-        const seg = session.nanoSentences[i]
-        if (typeof seg.end === 'number' && (lastEnd === undefined || seg.end > lastEnd)) lastEnd = seg.end
-      }
-      const boundary = lastEnd === undefined
-        ? session.connStartOffset
-        : Math.floor(lastEnd * BYTES_PER_MS)
-      session.sentOffset = Math.min(session.sentOffset, Math.max(session.connStartOffset, boundary))
-    } else {
-      session.baseText = joinOverlap(session.baseText, session.committed)
-      session.committed = ''
-      session.online = ''
-      const lower = Math.max(session.streamStartOffset, session.connStartOffset)
-      session.sentOffset = Math.min(session.sentOffset, Math.max(lower, session.lastOfflineSentOffset))
-    }
+    // Only sentences from the current connection describe what this connection's
+    // server actually acknowledged. Re-send from the end of that acknowledged
+    // range and remember it as the durable resume checkpoint.
+    this.rollbackToAcknowledged(session)
 
     if (session.stopping) {
       session.status = session.phase === 'recording' ? 'finalizing' : 'transcribing'
@@ -677,7 +859,7 @@ export class AsrManager {
           if (!session.finalized) {
             void this.finalizeIncomplete(session, '语音识别断开后未能恢复，录音已保存在本机，可稍后补转写。')
           }
-        }, STOP_CONNECT_TIMEOUT_MS)
+        }, this.stopConnectTimeoutMs)
       }
     } else {
       session.status = session.phase === 'recording'
@@ -689,7 +871,7 @@ export class AsrManager {
   }
 
   scheduleReconnect(session) {
-    if (this.disposed || session.finalized || session.ws || session.connecting || session.retryTimer) return
+    if (this.disposed || session.finalized || session.suspended || session.ws || session.connecting || session.retryTimer) return
     if (!session.settings.url) return
     if (session.phase === 'transcribing' && session.retryCount >= MAX_2PASS_RETRIES) {
       void this.finalizeIncomplete(session, '语音识别连接失败，请检查地址、token 或证书设置后重试。')
@@ -712,7 +894,18 @@ export class AsrManager {
 
   async completeFinal(session) {
     if (session.finalized) return
+    const fresh = this.freshTranscript(session)
     const text = this.finalTranscript(session)
+    if (!fresh && session.phase === 'transcribing') {
+      if (!session.priorTranscript || !session.stopping) {
+        // A resumed transcription that recognized nothing new must keep the
+        // existing transcript and stay retryable from its checkpoint.
+        await this.finalizeIncomplete(session, '这次没有识别到新的文字，已保留原有转写，录音已保存。')
+        return
+      }
+      // All remaining audio was processed and only silence was left after the
+      // saved checkpoint: keep the prior transcript and finish normally.
+    }
     if (!text) {
       if (session.previousTranscript) {
         await this.finalizeIncomplete(session, '这次没有识别到文字，已保留原有转写，录音已保存。')
@@ -726,11 +919,13 @@ export class AsrManager {
     session.status = 'done'
     session.error = ''
     session.partial = ''
+    session.ackOffset = session.bytesWritten
     this.clearSession(session)
     try { session.ws?.close() } catch {}
     session.ws = null
     await this.persistNow(session)
     this.sessions.delete(session.id)
+    void this.resumeSuspendedTranscriptions()
   }
 
   async finalizeIncomplete(session, message) {
@@ -745,16 +940,11 @@ export class AsrManager {
     session.ws = null
     await this.persistNow(session)
     this.sessions.delete(session.id)
+    void this.resumeSuspendedTranscriptions()
   }
 
   clearSession(session) {
-    for (const key of ['retryTimer', 'pumpTimer', 'finalWaitTimer', 'stopConnectTimer']) {
-      if (session[key]) {
-        clearTimeout(session[key])
-        clearInterval(session[key])
-        session[key] = null
-      }
-    }
+    this.clearTimers(session)
     const pending = this.persistTimers.get(session.id)
     if (pending) {
       clearTimeout(pending)
@@ -785,6 +975,7 @@ export class AsrManager {
         transcript: this.currentTranscript(session),
         partial: session.partial || '',
         needsTranscribe: Boolean(session.needsTranscribe),
+        transcribeOffset: Math.min(session.bytesWritten, Math.max(0, Math.round(session.ackOffset || 0))),
         durationMs: Math.round(session.bytesWritten / BYTES_PER_MS),
         error: session.error || '',
         protocol: session.protocol,

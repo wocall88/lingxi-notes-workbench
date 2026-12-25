@@ -325,3 +325,224 @@ test('audio upload is idempotent when the client retries the same chunk', async 
     await cleanup(env)
   }
 })
+
+async function seedRecordingWithAudio(store, markers, patch = {}) {
+  const { recording } = await store.createRecording({ title: patch.title || '断点测试' })
+  const frames = markers.map((marker) => {
+    const frame = Buffer.alloc(3200)
+    frame.writeUInt32LE(marker, 0)
+    return frame
+  })
+  await fs.writeFile(store.pcmPath(recording.id), Buffer.concat(frames))
+  await store.updateRecording(recording.id, {
+    status: 'recorded',
+    needsTranscribe: true,
+    hasAudio: true,
+    durationMs: frames.length * 100,
+    transcript: patch.transcript || ''
+  })
+  return recording.id
+}
+
+function nanoContentServer(record, options = {}) {
+  return (socket) => {
+    let buffer = Buffer.alloc(0)
+    let index = 0
+    const textOf = options.textOf || ((marker) => `内容${marker}。`)
+    const onMarker = options.onMarker || null
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        if (data.toString() === 'STOP') socket.send(JSON.stringify({ sentences: [], partial: '', is_final: true }))
+        return
+      }
+      buffer = Buffer.concat([buffer, data])
+      while (buffer.length >= 3200) {
+        const frame = buffer.subarray(0, 3200)
+        buffer = buffer.subarray(3200)
+        index += 1
+        const marker = frame.readUInt32LE(0)
+        record.push(marker)
+        socket.send(JSON.stringify({
+          sentences: [{ text: textOf(marker), start: (index - 1) * 100, end: index * 100, spk: 0 }],
+          partial: '',
+          is_final: false
+        }))
+        if (onMarker && onMarker(marker)) return
+      }
+    })
+  }
+}
+
+test('interrupted supplementary transcription resumes from its saved checkpoint', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-asr-resume-'))
+  const store = new NoteStore(dir)
+  await store.ensureReady()
+  let wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+  await new Promise((resolve) => wss.once('listening', resolve))
+  const port = wss.address().port
+  const totalFrames = 50
+  const id = await seedRecordingWithAudio(store, Array.from({ length: totalFrames }, (_, i) => i))
+  const phase1Frames = []
+  let interrupted = false
+  const phase1Closed = new Promise((resolve) => {
+    wss.on('close', resolve)
+    wss.on('connection', (socket) => {
+      let buffer = Buffer.alloc(0)
+      let index = 0
+      socket.on('message', (data, isBinary) => {
+        if (interrupted) return
+        if (!isBinary) return
+        buffer = Buffer.concat([buffer, data])
+        while (buffer.length >= 3200) {
+          const frame = buffer.subarray(0, 3200)
+          buffer = buffer.subarray(3200)
+          index += 1
+          const marker = frame.readUInt32LE(0)
+          phase1Frames.push(marker)
+          socket.send(JSON.stringify({
+            sentences: [{ text: `内容${marker}。`, start: (index - 1) * 100, end: index * 100, spk: 0 }],
+            partial: '',
+            is_final: false
+          }))
+          if (marker === 9) {
+            interrupted = true
+            // Let the client receive the first 10 sentences, then cut the server.
+            setTimeout(() => {
+              for (const client of wss.clients) { try { client.terminate() } catch {} }
+              wss.close()
+            }, 60)
+            return
+          }
+        }
+      })
+    })
+  })
+  await store.updateSettings({ protocol: 'nano', url: `ws://127.0.0.1:${port}/`, token: '', tlsInsecure: true })
+  const manager = new AsrManager(store, { retryDelayMs: 30, stopConnectTimeoutMs: 200, finalizeTimeoutMs: 300 })
+  let wss2
+  try {
+    await manager.transcribe(id)
+    const paused = await waitFor(async () => {
+      const state = await manager.getState(id)
+      return state.status === 'recorded' && state.needsTranscribe === true
+    }, 8000)
+    assert.ok(paused, '服务器中断后补转写应停下来并保留断点')
+    await phase1Closed
+    assert.deepEqual(phase1Frames, Array.from({ length: 10 }, (_, i) => i))
+
+    const saved = await store.getRecording(id)
+    const savedLines = saved.transcript.split('\n').filter(Boolean)
+    assert.equal(savedLines.length, 10)
+    assert.equal(savedLines[0], '发言人1：内容0。')
+    assert.equal(savedLines[9], '发言人1：内容9。')
+    assert.equal(saved.transcribeOffset, 10 * 3200)
+
+    // Bring the ASR server back and resume the same transcription.
+    const phase2Frames = []
+    wss2 = new WebSocketServer({ port, host: '127.0.0.1' })
+    await new Promise((resolve) => wss2.once('listening', resolve))
+    wss2.on('connection', nanoContentServer(phase2Frames))
+    await manager.transcribe(id)
+    assert.ok(await waitFor(async () => (await manager.getState(id)).status === 'done', 8000), '续传应能完成')
+
+    assert.equal(phase2Frames[0], 10, '续传应从中断的音频位置继续，而不是从第 0 帧重新开始')
+    assert.deepEqual(phase2Frames, Array.from({ length: 40 }, (_, i) => i + 10))
+    const final = await manager.getState(id)
+    const lines = final.transcript.split('\n')
+    assert.equal(lines.length, totalFrames)
+    assert.equal(new Set(lines).size, totalFrames)
+    assert.equal(lines[0], '发言人1：内容0。')
+    assert.equal(lines[totalFrames - 1], `发言人1：内容${totalFrames - 1}。`)
+    assert.equal(final.needsTranscribe, false)
+  } finally {
+    manager.dispose()
+    try { await new Promise((resolve) => wss.close(resolve)) } catch {}
+    if (wss2) await new Promise((resolve) => wss2.close(resolve))
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('starting a new recording suspends background transcription and resumes it afterwards', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-asr-priority-'))
+  const store = new NoteStore(dir)
+  await store.ensureReady()
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+  await new Promise((resolve) => wss.once('listening', resolve))
+  const port = wss.address().port
+  const oldTotal = 400
+  const oldId = await seedRecordingWithAudio(store, Array.from({ length: oldTotal }, (_, i) => i), { title: '旧录音' })
+  const oldFrames = []
+  const newFrames = []
+  wss.on('connection', (socket) => {
+    let buffer = Buffer.alloc(0)
+    let index = 0
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        if (data.toString() === 'STOP') socket.send(JSON.stringify({ sentences: [], partial: '', is_final: true }))
+        return
+      }
+      buffer = Buffer.concat([buffer, data])
+      while (buffer.length >= 3200) {
+        const frame = buffer.subarray(0, 3200)
+        buffer = buffer.subarray(3200)
+        index += 1
+        const marker = frame.readUInt32LE(0)
+        const isOld = marker < 1000
+        const target = isOld ? oldFrames : newFrames
+        target.push(marker)
+        const text = isOld ? `旧内容${marker}。` : `新内容${marker - 1000}。`
+        socket.send(JSON.stringify({
+          sentences: [{ text, start: (index - 1) * 100, end: index * 100, spk: 0 }],
+          partial: '',
+          is_final: false
+        }))
+      }
+    })
+  })
+  await store.updateSettings({ protocol: 'nano', url: `ws://127.0.0.1:${port}/`, token: '', tlsInsecure: true })
+  const manager = new AsrManager(store, { retryDelayMs: 40, stopConnectTimeoutMs: 400, finalizeTimeoutMs: 500 })
+  try {
+    await manager.transcribe(oldId)
+    assert.ok(await waitFor(async () => (await manager.getState(oldId)).transcript.includes('旧内容5。'), 4000), '旧录音应开始补转写')
+    const oldBefore = oldFrames.length
+    assert.ok(oldBefore < oldTotal, '旧录音补转写此时应仍在进行')
+
+    // Start a live recording while the old transcription is still running.
+    const started = await manager.startRecording({ title: '新录音' })
+    const newId = started.id
+    const paused = await manager.getState(oldId)
+    assert.equal(paused.status, 'transcribe-paused')
+    assert.ok(paused.transcript.includes('旧内容5。'), '暂停时应保留已经识别出的文字')
+    assert.ok(paused.transcribeOffset > 0, '暂停时应保留续传断点')
+    assert.ok(paused.transcribeOffset < oldTotal * 3200, '断点应位于文件中间，便于验证续传')
+
+    // The paused transcription must not keep sending while the live recording runs.
+    await new Promise((resolve) => setTimeout(resolve, 180))
+    assert.equal(oldFrames.length, oldBefore, '当前录音期间不应继续补发旧录音音频')
+
+    for (let i = 0; i < 20; i++) {
+      const frame = Buffer.alloc(3200)
+      frame.writeUInt32LE(1000 + i, 0)
+      await manager.appendAudio(newId, frame)
+    }
+    assert.ok(await waitFor(async () => (await manager.getState(newId)).transcript.includes('新内容19。'), 4000), '当前录音应正常实时转写')
+    await manager.stop(newId)
+    assert.ok(await waitFor(async () => (await manager.getState(newId)).status === 'done', 4000))
+    assert.equal((await manager.getState(newId)).transcript.split('\n').length, 20)
+
+    // Once the live recording is finished, the paused transcription resumes from its checkpoint.
+    assert.ok(await waitFor(async () => (await manager.getState(oldId)).status === 'done', 8000), '当前录音结束后应自动继续旧录音的补转写')
+    const oldFinal = await manager.getState(oldId)
+    const oldLines = oldFinal.transcript.split('\n')
+    assert.equal(oldLines.length, oldTotal)
+    assert.equal(new Set(oldLines).size, oldTotal)
+    assert.equal(oldLines[0], '发言人1：旧内容0。')
+    assert.equal(oldLines[oldTotal - 1], `发言人1：旧内容${oldTotal - 1}。`)
+    const oldStore = await store.getRecording(oldId)
+    assert.equal(oldStore.needsTranscribe, false)
+  } finally {
+    manager.dispose()
+    await new Promise((resolve) => wss.close(resolve))
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
