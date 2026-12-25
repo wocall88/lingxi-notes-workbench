@@ -742,9 +742,16 @@ export class AsrManager {
       session.error = friendlyError(error)
     }
     if (session.finalWaitTimer) clearTimeout(session.finalWaitTimer)
+    // The 2pass runtime consumes audio at roughly real-time speed even when
+    // buffered audio was uploaded in a burst (catch-up after reconnect or a
+    // supplementary transcription). Give it enough time to emit its final
+    // message instead of completing early with a truncated transcript.
+    const acknowledged = Math.min(session.bytesWritten, Math.max(session.ackOffset || 0, session.connStartOffset || 0))
+    const remainingMs = Math.max(0, session.bytesWritten - acknowledged) / BYTES_PER_MS
+    const waitMs = this.finalizeTimeoutMs + Math.ceil(remainingMs)
     session.finalWaitTimer = setTimeout(() => {
       if (!session.finalized) void this.finalizeOnTimeout(session)
-    }, this.finalizeTimeoutMs)
+    }, waitMs)
   }
 
   handleMessage(session, data) {
@@ -823,12 +830,34 @@ export class AsrManager {
       session.committed = mergeTwoPassOffline(session.committed, typeof message.text === 'string' ? message.text : '')
       session.online = ''
       session.partial = ''
-      session.lastOfflineSentOffset = session.sentOffset
-      session.ackOffset = Math.max(session.ackOffset, Math.min(session.bytesWritten, session.sentOffset))
+      const endMs = numeric(message.end_time)
+      if (endMs !== undefined && endMs >= 0) {
+        // Real FunASR 2pass reports the time of the acknowledged audio slice
+        // relative to the current connection. Use it as the resume checkpoint
+        // instead of the send cursor, which may have raced far ahead in bursts.
+        const absolute = session.connStartOffset + Math.floor(endMs * BYTES_PER_MS / 2) * 2
+        const acknowledged = Math.max(session.connStartOffset, Math.min(session.sentOffset, session.bytesWritten, absolute))
+        session.lastOfflineSentOffset = Math.max(session.lastOfflineSentOffset || 0, acknowledged)
+        session.ackOffset = Math.max(session.ackOffset, acknowledged)
+      } else {
+        session.lastOfflineSentOffset = session.sentOffset
+        session.ackOffset = Math.max(session.ackOffset, Math.min(session.bytesWritten, session.sentOffset))
+      }
       this.schedulePersist(session, 700)
       if (session.stopping && (message.is_final === true || message.is_final === undefined)) {
         void this.completeFinal(session)
       }
+      return
+    }
+    if (message.is_final === true) {
+      // The real FunASR 2pass server ends the stream with a bare
+      // { is_final: true, text: "" } message that has no "mode" field.
+      const tail = cleanText(typeof message.text === 'string' ? message.text : '')
+      if (tail) {
+        session.committed = mergeTwoPassOffline(session.committed, tail)
+        this.schedulePersist(session, 700)
+      }
+      if (session.stopping) void this.completeFinal(session)
     }
   }
 
@@ -887,6 +916,13 @@ export class AsrManager {
   // ---- finalization & persistence --------------------------------------
 
   async finalizeOnTimeout(session) {
+    if (session.phase === 'transcribing' && session.protocol === '2pass') {
+      const acknowledged = Math.min(session.bytesWritten, Math.max(session.ackOffset || 0, session.connStartOffset || 0))
+      if (session.bytesWritten - acknowledged > 5 * BYTES_PER_MS * 1000) {
+        await this.finalizeIncomplete(session, '补转写等待超时，已保存已识别进度，可稍后从断点继续。')
+        return
+      }
+    }
     const text = this.finalTranscript(session)
     if (text) await this.completeFinal(session)
     else await this.finalizeIncomplete(session, '语音识别结束超时，录音已保存，可稍后补转写。')

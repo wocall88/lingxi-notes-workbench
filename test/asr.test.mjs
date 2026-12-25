@@ -590,3 +590,99 @@ test('2pass supplementary transcription finishes cleanly with the default protoc
     await cleanup(env)
   }
 })
+
+test('2pass bare is_final message ends the session immediately', async () => {
+  const env = await setup('2pass', (socket) => {
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        let message
+        try { message = JSON.parse(data.toString()) } catch { return }
+        if (message.is_speaking === false) {
+          // The real FunASR 2pass runtime ends with is_final only, no mode.
+          socket.send(JSON.stringify({ is_final: true, text: '', timestamp: Date.now(), wav_name: 'test' }))
+        }
+        return
+      }
+      if (data.length < 4) return
+      const marker = data.readUInt32LE(0)
+      socket.send(JSON.stringify({ mode: '2pass-offline', text: `内容${marker}。`, is_final: false }))
+    })
+  }, { retryDelayMs: 40, stopConnectTimeoutMs: 300, finalizeTimeoutMs: 8000 })
+  try {
+    const started = await env.manager.startRecording({ title: '2pass 结束信号' })
+    const id = started.id
+    for (let i = 0; i < 10; i++) {
+      const frame = Buffer.alloc(1920)
+      frame.writeUInt32LE(i, 0)
+      await env.manager.appendAudio(id, frame)
+    }
+    assert.ok(await waitFor(async () => (await env.manager.getState(id)).transcript.includes('内容9'), 3000))
+    const t0 = Date.now()
+    await env.manager.stop(id)
+    assert.ok(await waitFor(async () => (await env.manager.getState(id)).status === 'done', 3000), '收到 is_final 后应立即完成，不应等到 20 秒超时')
+    const state = await env.manager.getState(id)
+    assert.equal(state.transcript, Array.from({ length: 10 }, (_, i) => `内容${i}。`).join(''))
+    assert.ok(Date.now() - t0 < 3000)
+  } finally {
+    await cleanup(env)
+  }
+})
+
+test('2pass interruption resumes from the server end_time checkpoint instead of truncating', async () => {
+  const connFrames = []
+  let connSeq = 0
+  let stopFirstConnection = false
+  const env = await setup('2pass', (socket) => {
+    const conn = ++connSeq
+    const frames = []
+    connFrames.push(frames)
+    let index = 0
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        let message
+        try { message = JSON.parse(data.toString()) } catch { return }
+        if (conn === 1 && stopFirstConnection) return
+        if (message.is_speaking === false) socket.send(JSON.stringify({ is_final: true, text: '', timestamp: Date.now(), wav_name: 'test' }))
+        return
+      }
+      if (conn === 1 && stopFirstConnection) return
+      const marker = data.readUInt32LE(0)
+      index += 1
+      frames.push(marker)
+      socket.send(JSON.stringify({
+        mode: '2pass-offline',
+        text: `第${marker}段。`,
+        start_time: (index - 1) * 60,
+        end_time: index * 60,
+        is_final: false
+      }))
+      if (conn === 1 && index === 10) {
+        stopFirstConnection = true
+        setTimeout(() => { for (const client of env.wss.clients) { try { client.terminate() } catch {} } }, 80)
+        return
+      }
+    })
+  }, { retryDelayMs: 50, stopConnectTimeoutMs: 500, finalizeTimeoutMs: 8000 })
+  try {
+    const { recording } = await env.store.createRecording({ title: '2pass 断线续传', protocol: '2pass' })
+    const frames = []
+    for (let i = 0; i < 40; i++) {
+      const frame = Buffer.alloc(1920)
+      frame.writeUInt32LE(i, 0)
+      frames.push(frame)
+    }
+    await fs.writeFile(env.store.pcmPath(recording.id), Buffer.concat(frames))
+    await env.store.updateRecording(recording.id, { status: 'recorded', needsTranscribe: true, hasAudio: true, durationMs: 40 * 60 })
+    await env.manager.transcribe(recording.id)
+    assert.ok(await waitFor(async () => (await env.manager.getState(recording.id)).status === 'done', 8000), '断线后应从断点续传并完成')
+    const state = await env.manager.getState(recording.id)
+    assert.equal(state.transcript, Array.from({ length: 40 }, (_, i) => `第${i}段。`).join(''))
+    assert.ok(connFrames.length >= 2)
+    assert.equal(connFrames[0][0], 0)
+    assert.ok(connFrames[1][0] > 0, '续传不应从第 0 帧重新开始')
+    assert.ok(connFrames[1][0] < 40, '断点必须位于音频中间，不能整段跳过')
+    assert.equal(connFrames[1][connFrames[1].length - 1], 39)
+  } finally {
+    await cleanup(env)
+  }
+})
