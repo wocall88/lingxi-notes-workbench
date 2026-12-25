@@ -16,7 +16,7 @@ async function waitFor(check, timeoutMs = 5000) {
   return false
 }
 
-async function setup(protocol, handler) {
+async function setup(protocol, handler, managerOptions) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-asr-test-'))
   const store = new NoteStore(dir)
   await store.ensureReady()
@@ -25,7 +25,7 @@ async function setup(protocol, handler) {
   const port = wss.address().port
   wss.on('connection', handler)
   await store.updateSettings({ protocol, url: `ws://127.0.0.1:${port}/`, token: '', tlsInsecure: true })
-  const manager = new AsrManager(store)
+  const manager = new AsrManager(store, managerOptions)
   return { dir, store, wss, manager }
 }
 
@@ -211,6 +211,116 @@ test('continuing a recording appends audio and transcript to the same recording'
     const saved = await env.store.getRecording(id)
     assert.equal(saved.transcript, final.transcript)
     assert.equal(saved.durationMs, 300)
+  } finally {
+    await cleanup(env)
+  }
+})
+
+test('nano reconnect only resends unacknowledged audio and never duplicates earlier transcript', async () => {
+  const received = []
+  const connMarkers = []
+  const env = await setup('nano', (socket) => {
+    const conn = connMarkers.length + 1
+    const markers = []
+    connMarkers.push(markers)
+    let buffer = Buffer.alloc(0)
+    let index = 0
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        if (data.toString() === 'STOP') {
+          socket.send(JSON.stringify({ sentences: [], partial: '', is_final: true }))
+        }
+        return
+      }
+      buffer = Buffer.concat([buffer, data])
+      while (buffer.length >= 3200) {
+        const frame = buffer.subarray(0, 3200)
+        buffer = buffer.subarray(3200)
+        index += 1
+        const marker = frame.readUInt32LE(0)
+        markers.push(marker)
+        received.push(marker)
+        socket.send(JSON.stringify({
+          sentences: [{ text: `内容${marker}。`, start: (index - 1) * 100, end: index * 100, spk: 0 }],
+          partial: '',
+          is_final: false
+        }))
+        if ((conn === 1 && index === 10) || (conn === 2 && index === 30)) {
+          socket.close()
+          return
+        }
+      }
+    })
+  }, { retryDelayMs: 60 })
+  try {
+    const started = await env.manager.startRecording({ title: '断线重连' })
+    const id = started.id
+    const totalFrames = 120
+    for (let i = 0; i < totalFrames; i++) {
+      const frame = Buffer.alloc(3200)
+      frame.writeUInt32LE(i, 0)
+      await env.manager.appendAudio(id, frame)
+    }
+    assert.ok(await waitFor(async () => (await env.manager.getState(id)).transcript.includes(`内容${totalFrames - 1}`), 8000))
+    assert.ok(await waitFor(() => received.length >= totalFrames, 8000))
+    await env.manager.stop(id)
+    assert.ok(await waitFor(async () => (await env.manager.getState(id)).status === 'done'))
+    const state = await env.manager.getState(id)
+    const lines = state.transcript.split('\n')
+    assert.equal(lines.length, totalFrames)
+    assert.equal(new Set(lines).size, totalFrames)
+    assert.equal(lines[0], '发言人1：内容0。')
+    assert.equal(lines[lines.length - 1], `发言人1：内容${totalFrames - 1}。`)
+    assert.equal(connMarkers.length, 3)
+    // The third connection must continue from where the second one stopped
+    // acknowledging, not restart from an older connection's timestamps.
+    assert.ok(connMarkers[2][0] >= 40, `重连起点应接近已确认位置，实际第 3 次连接从第 ${connMarkers[2][0]} 帧开始`)
+    assert.equal(connMarkers[1][0], 10)
+    assert.ok(new Set(received).size === totalFrames)
+  } finally {
+    await cleanup(env)
+  }
+})
+
+test('pump drains buffered audio in batches after a backlog instead of staying one frame per tick', async () => {
+  let frames = 0
+  const env = await setup('nano', (socket) => {
+    socket.on('message', (_data, isBinary) => { if (isBinary) frames += 1 })
+  }, { retryDelayMs: 60 })
+  try {
+    const started = await env.manager.startRecording({ title: '积压追赶' })
+    const id = started.id
+    for (let i = 0; i < 80; i++) await env.manager.appendAudio(id, Buffer.alloc(3200))
+    const startedAt = Date.now()
+    assert.ok(await waitFor(() => frames >= 80, 3000), '积压的音频应在 3 秒内追上，而不是逐帧按实时速度发送')
+    assert.ok(Date.now() - startedAt < 3000)
+    const snapshot = await env.manager.getState(id)
+    assert.equal(snapshot.pendingSeconds, 0)
+  } finally {
+    await cleanup(env)
+  }
+})
+
+test('audio upload is idempotent when the client retries the same chunk', async () => {
+  const env = await setup('nano', (socket) => { socket.on('message', () => {}) }, { retryDelayMs: 60 })
+  try {
+    const started = await env.manager.startRecording({ title: '上传幂等' })
+    const id = started.id
+    const chunkA = Buffer.alloc(4800, 1)
+    const chunkB = Buffer.alloc(4800, 2)
+    const first = await env.manager.appendAudio(id, chunkA, 0)
+    assert.equal(first.duplicate, false)
+    const retried = await env.manager.appendAudio(id, chunkA, 0)
+    assert.equal(retried.duplicate, true)
+    assert.equal(retried.bytesWritten, 4800)
+    const second = await env.manager.appendAudio(id, chunkB, 4800)
+    assert.equal(second.bytesWritten, 9600)
+    // A partially overlapping retry only appends the missing tail.
+    const overlap = await env.manager.appendAudio(id, Buffer.alloc(7200, 3), 4800)
+    assert.equal(overlap.bytesWritten, 12000)
+    const stat = await fs.stat(env.store.pcmPath(id))
+    assert.equal(stat.size, 12000)
+    await assert.rejects(() => env.manager.appendAudio(id, chunkA, 99999))
   } finally {
     await cleanup(env)
   }

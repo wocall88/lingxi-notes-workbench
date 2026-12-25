@@ -8,7 +8,10 @@ const RETRY_DELAY_MS = 4000
 const MAX_2PASS_RETRIES = 15
 const FINALIZE_TIMEOUT_MS = 20000
 const STOP_CONNECT_TIMEOUT_MS = 15000
-const MAX_PENDING_BEFORE_STOP_BYTES = 20 * BYTES_PER_MS * 1000 // 20 s
+// Catch-up budget: after a reconnect, drain buffered audio in batches instead of
+// one frame per timer tick, otherwise a long recording can never catch up.
+const MAX_PUMP_FRAMES_PER_TICK = 60
+const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024
 
 const PUNCTUATION = /[。，、；：？！,.;:?!]/
 
@@ -63,8 +66,13 @@ export function parseNanoItem(item) {
 export function mergeTwoPassOffline(committed, raw) {
   const text = cleanText(raw)
   if (!text) return committed
+  if (!committed) return text
   if (committed === text || committed.endsWith(text)) return committed
   if (text.startsWith(committed)) return text
+  const max = Math.min(committed.length, text.length, 200)
+  for (let len = max; len >= 4; len--) {
+    if (committed.endsWith(text.slice(0, len))) return committed + text.slice(len)
+  }
   return committed + text
 }
 
@@ -74,7 +82,7 @@ export function joinOverlap(a, b) {
   if (!b) return a
   if (a.endsWith(b)) return a
   if (b.startsWith(a)) return b
-  const max = Math.min(a.length, b.length, 40)
+  const max = Math.min(a.length, b.length, 200)
   for (let len = max; len >= 2; len--) {
     if (a.endsWith(b.slice(0, len))) return a + b.slice(len)
   }
@@ -115,8 +123,9 @@ function speakerLabel(spk) {
 }
 
 export class AsrManager {
-  constructor(store) {
+  constructor(store, options = {}) {
     this.store = store
+    this.retryDelayMs = Number.isFinite(options.retryDelayMs) ? Math.max(10, options.retryDelayMs) : RETRY_DELAY_MS
     this.sessions = new Map()
     this.persistTimers = new Map()
     this.disposed = false
@@ -168,16 +177,30 @@ export class AsrManager {
     return this.snapshot(session)
   }
 
-  async appendAudio(id, buffer) {
+  async appendAudio(id, buffer, offset) {
     await this.store.ensureReady()
     const session = this.sessions.get(id)
     if (!session || session.finalized) throw new Error('录音会话不存在或已结束。')
     if (session.stopping) return this.snapshot(session)
     if (!buffer || !buffer.length) return this.snapshot(session)
+    // Idempotent append: the client sends the byte offset it believes comes next.
+    // A retried upload whose first response was lost is recognized as already
+    // applied instead of appending the same audio twice.
+    if (Number.isFinite(offset) && offset >= 0) {
+      const target = session.bytesWritten
+      if (offset > target) throw new Error('音频上传顺序不一致，请重试。')
+      if (offset < target) {
+        const end = offset + buffer.length
+        if (end <= target) {
+          return { ok: true, duplicate: true, bytesWritten: target, durationMs: Math.round(target / BYTES_PER_MS) }
+        }
+        buffer = buffer.subarray(target - offset)
+      }
+    }
     fs.appendFileSync(session.pcmPath, buffer)
     session.bytesWritten += buffer.length
     this.schedulePersist(session, 1200)
-    return { ok: true, durationMs: Math.round(session.bytesWritten / BYTES_PER_MS) }
+    return { ok: true, duplicate: false, bytesWritten: session.bytesWritten, durationMs: Math.round(session.bytesWritten / BYTES_PER_MS) }
   }
 
   async stop(id) {
@@ -194,10 +217,6 @@ export class AsrManager {
 
     if (!session.settings.url) {
       await this.finalizeIncomplete(session, '未配置语音识别服务，录音已保存在本机，可稍后补转写。')
-      return this.getState(id)
-    }
-    if (session.bytesWritten - session.sentOffset > MAX_PENDING_BEFORE_STOP_BYTES) {
-      await this.finalizeIncomplete(session, '录音已保存，还有部分内容未转写，可在录音库补转写。')
       return this.getState(id)
     }
     if (!session.ws || session.ws.readyState !== WebSocket.OPEN) {
@@ -258,7 +277,8 @@ export class AsrManager {
       error: rec.error || '',
       ended: true,
       protocol: rec.protocol,
-      hasAudio: Boolean(rec.hasAudio)
+      hasAudio: Boolean(rec.hasAudio),
+      bytesWritten: Math.round((rec.durationMs || 0) * BYTES_PER_MS)
     }
   }
 
@@ -303,6 +323,8 @@ export class AsrManager {
       priorTranscript: '',
       streamStartOffset: 0,
       continuation: false,
+      connStartOffset: 0,
+      connSentenceStart: 0,
       nanoSentences: [],
       nanoKeys: new Set(),
       partial: '',
@@ -336,7 +358,8 @@ export class AsrManager {
       error: session.error || '',
       ended: Boolean(session.finalized),
       protocol: session.protocol,
-      hasAudio: session.bytesWritten > 0
+      hasAudio: session.bytesWritten > 0,
+      bytesWritten: session.bytesWritten
     }
   }
 
@@ -413,6 +436,10 @@ export class AsrManager {
       session.connecting = false
       session.error = ''
       session.retryCount = 0
+      // Each WebSocket connection is a fresh ASR stream: its timestamps start
+      // from zero at the first audio frame this connection will receive.
+      session.connStartOffset = session.sentOffset
+      session.connSentenceStart = session.nanoSentences.length
       if (session.stopConnectTimer) {
         clearTimeout(session.stopConnectTimer)
         session.stopConnectTimer = null
@@ -485,22 +512,26 @@ export class AsrManager {
     if (!ws || ws.readyState !== WebSocket.OPEN || session.finalized) return
     if (session.finishedSent) return
     const frameBytes = session.protocol === 'nano' ? NANO_FRAME_BYTES : TWO_PASS_FRAME_BYTES
-    if (session.sentOffset + frameBytes <= session.bytesWritten) {
-      const buf = Buffer.alloc(frameBytes)
-      let fd
-      try {
-        fd = fs.openSync(session.pcmPath, 'r')
+    // Send a batch when a backlog exists (after reconnect, pause or slow disk)
+    // so the stream can catch up with real time; normally only one frame is ready.
+    let budget = MAX_PUMP_FRAMES_PER_TICK
+    let fd
+    try {
+      fd = fs.openSync(session.pcmPath, 'r')
+      while (budget-- > 0 && session.sentOffset + frameBytes <= session.bytesWritten) {
+        if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) break
+        const buf = Buffer.allocUnsafe(frameBytes)
         const read = fs.readSync(fd, buf, 0, frameBytes, session.sentOffset)
-        if (read < frameBytes) return
+        if (read < frameBytes) break
         ws.send(buf, { binary: true })
         session.sentOffset += frameBytes
-      } catch (error) {
-        session.error = friendlyError(error)
-        return
-      } finally {
-        if (fd !== undefined) {
-          try { fs.closeSync(fd) } catch {}
-        }
+      }
+    } catch (error) {
+      session.error = friendlyError(error)
+      return
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd) } catch {}
       }
     }
     if (session.stopping && session.sentOffset >= session.bytesWritten) {
@@ -533,12 +564,36 @@ export class AsrManager {
     if (session.protocol === 'nano') {
       const list = nanoSentences(message)
       let changed = false
+      const baseMs = session.connStartOffset / BYTES_PER_MS
       for (const raw of list) {
         if (session.nanoSentences.length >= 20000) break
         const item = parseNanoItem(raw)
         if (!item) continue
-        const key = `${item.start ?? ''}|${item.spk ?? ''}|${item.text}`
+        // Nano timestamps are relative to the current WebSocket stream. Convert
+        // them to the recording's absolute timeline so a reconnect starts a new
+        // timebase and re-sent audio can still be deduplicated.
+        if (typeof item.start === 'number') item.start = baseMs + item.start
+        if (typeof item.end === 'number') {
+          item.end = Math.max(typeof item.start === 'number' ? item.start : baseMs, baseMs + item.end)
+        }
+        const spkKey = item.spk === undefined ? '' : String(item.spk)
+        const key = typeof item.start === 'number'
+          ? `${Math.round(item.start)}|${spkKey}|${item.text}`
+          : `|${spkKey}|${item.text}`
         if (session.nanoKeys.has(key)) continue
+        if (typeof item.start === 'number') {
+          let duplicate = false
+          for (let i = session.nanoSentences.length - 1; i >= 0; i--) {
+            const seg = session.nanoSentences[i]
+            if (typeof seg.start !== 'number') continue
+            if (item.start - seg.start > 1000) break
+            if (seg.text === item.text && String(seg.spk ?? '') === spkKey && Math.abs(seg.start - item.start) <= 300) {
+              duplicate = true
+              break
+            }
+          }
+          if (duplicate) continue
+        }
         session.nanoKeys.add(key)
         session.nanoSentences.push(item)
         changed = true
@@ -595,17 +650,24 @@ export class AsrManager {
     session.partial = ''
 
     if (session.protocol === 'nano') {
-      let lastEnd = 0
-      for (const seg of session.nanoSentences) {
-        if (typeof seg.end === 'number' && seg.end > lastEnd) lastEnd = seg.end
+      // Only sentences from the current connection describe what this
+      // connection's server actually acknowledged. Re-send from the end of the
+      // last acknowledged sentence, never from an older connection's timebase.
+      let lastEnd
+      for (let i = session.connSentenceStart; i < session.nanoSentences.length; i++) {
+        const seg = session.nanoSentences[i]
+        if (typeof seg.end === 'number' && (lastEnd === undefined || seg.end > lastEnd)) lastEnd = seg.end
       }
-      const boundary = session.streamStartOffset + Math.max(0, Math.floor(lastEnd * BYTES_PER_MS))
-      session.sentOffset = Math.min(session.sentOffset, boundary)
+      const boundary = lastEnd === undefined
+        ? session.connStartOffset
+        : Math.floor(lastEnd * BYTES_PER_MS)
+      session.sentOffset = Math.min(session.sentOffset, Math.max(session.connStartOffset, boundary))
     } else {
       session.baseText = joinOverlap(session.baseText, session.committed)
       session.committed = ''
       session.online = ''
-      session.sentOffset = Math.min(session.sentOffset, Math.max(session.streamStartOffset, session.lastOfflineSentOffset))
+      const lower = Math.max(session.streamStartOffset, session.connStartOffset)
+      session.sentOffset = Math.min(session.sentOffset, Math.max(lower, session.lastOfflineSentOffset))
     }
 
     if (session.stopping) {
@@ -637,7 +699,7 @@ export class AsrManager {
     session.retryTimer = setTimeout(() => {
       session.retryTimer = null
       if (!session.finalized) this.connect(session)
-    }, RETRY_DELAY_MS)
+    }, this.retryDelayMs)
   }
 
   // ---- finalization & persistence --------------------------------------

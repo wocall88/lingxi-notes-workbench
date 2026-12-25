@@ -284,10 +284,17 @@ export function registerRoutes(ctx, store, asr, context) {
     return jsonResponse({ recording: await asr.getState(id) })
   })
   route('/recording/audio', 'POST', async (request) => {
-    const id = needId(queryOf(request).get('id'), '录音标识')
+    const query = queryOf(request)
+    const id = needId(query.get('id'), '录音标识')
+    const rawOffset = query.get('offset')
+    let offset
+    if (rawOffset !== null && rawOffset !== '') {
+      offset = Number(rawOffset)
+      if (!Number.isFinite(offset) || offset < 0) throw new RouteError('音频位置参数无效。')
+    }
     const ab = await request.arrayBuffer()
     if (ab.byteLength > 1024 * 1024) throw new RouteError('单次音频数据过大。', 413)
-    const result = await asr.appendAudio(id, Buffer.from(ab))
+    const result = await asr.appendAudio(id, Buffer.from(ab), offset)
     return jsonResponse(result)
   })
   route('/recording/audio', 'GET', async (request) => {

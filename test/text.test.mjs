@@ -38,6 +38,10 @@ test('mergeTwoPassOffline supports incremental and cumulative servers', () => {
   assert.equal(cumulative, '第一句。第二句。')
   cumulative = mergeTwoPassOffline(cumulative, '第二句。')
   assert.equal(cumulative, '第一句。第二句。')
+
+  // A reconnected stream may re-recognize the tail of already committed text.
+  let overlap = mergeTwoPassOffline('第一句。第二句。第三句。', '第二句。第三句。第四句。')
+  assert.equal(overlap, '第一句。第二句。第三句。第四句。')
 })
 
 test('joinOverlap joins reconnect ranges without repeating the overlap', () => {
@@ -45,6 +49,9 @@ test('joinOverlap joins reconnect ranges without repeating the overlap', () => {
   assert.equal(joinOverlap('第一句。', '第一句。第二句。'), '第一句。第二句。')
   assert.equal(joinOverlap('', 'abc'), 'abc')
   assert.equal(joinOverlap('abc', ''), 'abc')
+  // Long overlapping ranges (more than the old 40-char limit) also merge cleanly.
+  const longTail = '这是一段很长的已经识别过的文字用来验证重连边界不会重复追加内容第二句'
+  assert.equal(joinOverlap(longTail, `已经识别过的文字用来验证重连边界不会重复追加内容第二句${'和后续内容'.repeat(12)}`), `${longTail}${'和后续内容'.repeat(12)}`)
 })
 
 test('buildAsrUrl keeps existing token and sets configured token', () => {
