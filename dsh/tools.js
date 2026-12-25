@@ -397,7 +397,7 @@ export function createTools(store, context) {
 
   const saveRecordingMinutes = tool({
     name: 'lingxi_save_recording_minutes',
-    description: '保存 AI 生成的会议纪要到一段录音，并写入笔记：默认追加到用户当前打开的笔记（没有当前笔记时新建一篇），内容依次包含干净的录音链接、录音转写文字和会议纪要。提供 noteId 时追加到指定笔记；传 newNote=true 强制新建笔记。相同内容不会重复写入。用于录音纪要生成后用户确认保存时。',
+    description: '保存 AI 生成的会议纪要到一段录音，并写入笔记：默认追加到用户当前打开的笔记（没有当前笔记时新建一篇），内容依次包含干净的录音链接、录音转写文字和会议纪要。提供 noteId 时追加到指定笔记；传 newNote=true 强制新建笔记。相同内容不会重复写入。用于录音纪要生成后用户确认保存时。如果用户要求“插入当前笔记”，调用前必须先调用 lingxi_get_current_context 读取此刻打开的笔记，再把 currentNote.id 作为 noteId 传入，不要沿用对话中之前出现的旧 noteId；如果 currentNote 为空，则不传 noteId。',
     properties: {
       recordingId: stringProp('录音 id'),
       minutes: stringProp('完整的会议纪要正文（Markdown）'),
@@ -469,7 +469,7 @@ export function createTools(store, context) {
 
   const insertRecordingToNote = tool({
     name: 'lingxi_insert_recording_to_note',
-    description: '把一段录音的干净链接、转写文字（以及已有的会议纪要）插入到用户当前打开的笔记；没有当前笔记时新建笔记。用于“把这个录音插入当前笔记”“把录音链接和文字内容放到笔记里”。指定 noteId 可插入到别的笔记；已包含该录音链接时不会重复插入。',
+    description: '把一段录音的干净链接、转写文字（以及已有的会议纪要）插入到用户当前打开的笔记；没有当前笔记时新建笔记。用于“把这个录音插入当前笔记”“把录音链接和文字内容放到笔记里”。不传 noteId 时始终使用此刻打开的笔记（可先用 lingxi_get_current_context 确认）；只有用户明确指定某篇笔记时才传 noteId；已包含该录音链接时不会重复插入。',
     properties: {
       recordingId: stringProp('录音 id，可留空使用当前录音'),
       noteId: stringProp('可选：目标笔记 id；留空时用用户当前打开的笔记。')
