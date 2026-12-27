@@ -16,6 +16,47 @@ async function waitFor(check, timeoutMs = 5000) {
   return false
 }
 
+// Backfill transcription skips silent audio (VAD), so seeded recordings need
+// audible frames. The marker stays readable at the start of each frame.
+function audibleFrame(size, marker = 0, amplitude = 0.2) {
+  const frame = Buffer.alloc(size)
+  for (let i = 0; i < size / 2; i++) {
+    frame.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / 16000) * amplitude * 32767), i * 2)
+  }
+  frame.writeUInt32LE(marker, 0)
+  return frame
+}
+
+function audiblePcm(ms, amplitude = 0.2) {
+  return audibleFrame(Math.round(ms * 32), 0, amplitude)
+}
+
+function silentPcm(ms) {
+  return Buffer.alloc(Math.round(ms * 32))
+}
+
+async function closedPort() {
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+  await new Promise((resolve) => wss.once('listening', resolve))
+  const port = wss.address().port
+  await new Promise((resolve) => wss.close(resolve))
+  return port
+}
+
+function localStub(text = '本地识别。') {
+  const calls = []
+  return {
+    calls,
+    engine: {
+      snapshot: () => ({ available: true, ready: true, providerId: 'sensevoice-local', label: 'SenseVoiceSmall', model: 'SenseVoiceSmall', phase: 'ready', busy: false, reason: '', providers: [] }),
+      transcribe: async (pcm, options = {}) => {
+        calls.push({ bytes: pcm.length, language: options.language })
+        return { text, audioSeconds: pcm.length / 32000, inferenceSeconds: 0.05 }
+      }
+    }
+  }
+}
+
 async function setup(protocol, handler, managerOptions) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-asr-test-'))
   const store = new NoteStore(dir)
@@ -328,11 +369,7 @@ test('audio upload is idempotent when the client retries the same chunk', async 
 
 async function seedRecordingWithAudio(store, markers, patch = {}) {
   const { recording } = await store.createRecording({ title: patch.title || '断点测试' })
-  const frames = markers.map((marker) => {
-    const frame = Buffer.alloc(3200)
-    frame.writeUInt32LE(marker, 0)
-    return frame
-  })
+  const frames = markers.map((marker) => audibleFrame(3200, marker))
   await fs.writeFile(store.pcmPath(recording.id), Buffer.concat(frames))
   await store.updateRecording(recording.id, {
     status: 'recorded',
@@ -569,9 +606,7 @@ test('2pass supplementary transcription finishes cleanly with the default protoc
     const { recording } = await env.store.createRecording({ title: '2pass 补转写', protocol: '2pass' })
     const frames = []
     for (let i = 0; i < 50; i++) {
-      const frame = Buffer.alloc(1920)
-      frame.writeUInt32LE(i, 0)
-      frames.push(frame)
+      frames.push(audibleFrame(1920, i))
     }
     await fs.writeFile(env.store.pcmPath(recording.id), Buffer.concat(frames))
     await env.store.updateRecording(recording.id, {
@@ -667,9 +702,7 @@ test('2pass interruption resumes from the server end_time checkpoint instead of 
     const { recording } = await env.store.createRecording({ title: '2pass 断线续传', protocol: '2pass' })
     const frames = []
     for (let i = 0; i < 40; i++) {
-      const frame = Buffer.alloc(1920)
-      frame.writeUInt32LE(i, 0)
-      frames.push(frame)
+      frames.push(audibleFrame(1920, i))
     }
     await fs.writeFile(env.store.pcmPath(recording.id), Buffer.concat(frames))
     await env.store.updateRecording(recording.id, { status: 'recorded', needsTranscribe: true, hasAudio: true, durationMs: 40 * 60 })
@@ -682,6 +715,237 @@ test('2pass interruption resumes from the server end_time checkpoint instead of 
     assert.ok(connFrames[1][0] > 0, '续传不应从第 0 帧重新开始')
     assert.ok(connFrames[1][0] < 40, '断点必须位于音频中间，不能整段跳过')
     assert.equal(connFrames[1][connFrames[1].length - 1], 39)
+  } finally {
+    await cleanup(env)
+  }
+})
+
+test('local engine records and transcribes live audio without a remote server', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-local-live-'))
+  const store = new NoteStore(dir)
+  await store.ensureReady()
+  await store.updateSettings({ engine: 'local' })
+  const stub = localStub('本地实时识别。')
+  const manager = new AsrManager(store, { localSpeech: stub.engine })
+  try {
+    const started = await manager.startRecording({ title: '本地录音' })
+    assert.equal(started.engine, 'local')
+    assert.equal(started.status, 'live')
+    const id = started.id
+    await manager.appendAudio(id, audiblePcm(600))
+    await manager.appendAudio(id, silentPcm(700))
+    assert.ok(await waitFor(() => stub.calls.length >= 1, 5000), '本地应识别到语音段')
+    assert.ok(await waitFor(async () => (await manager.getState(id)).transcript.includes('本地实时识别'), 5000))
+    await manager.stop(id)
+    assert.ok(await waitFor(async () => (await manager.getState(id)).status === 'done', 5000), '本地录音应在停止后完成')
+    const final = await manager.getState(id)
+    assert.equal(final.engine, 'local')
+    assert.match(final.transcript, /本地实时识别/)
+    const saved = await store.getRecording(id)
+    assert.equal(saved.status, 'done')
+    assert.equal(saved.engine, 'local')
+    assert.equal(saved.transcript, final.transcript)
+  } finally {
+    manager.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('local engine keeps recording when the local model is not ready and marks it for retry', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-local-unready-'))
+  const store = new NoteStore(dir)
+  await store.ensureReady()
+  await store.updateSettings({ engine: 'local' })
+  const manager = new AsrManager(store, {
+    localSpeech: {
+      snapshot: () => ({ available: true, ready: false, providerId: 'sensevoice-local', label: 'SenseVoiceSmall', phase: 'unprepared', reason: '本地语音模型尚未准备，请点击“准备本地模型”。', providers: [] }),
+      transcribe: async () => { throw new Error('should not be called') }
+    }
+  })
+  try {
+    const started = await manager.startRecording({ title: '未准备模型' })
+    assert.equal(started.status, 'recording-local')
+    assert.match(started.error, /本地模型|本地语音模型/)
+    const id = started.id
+    await manager.appendAudio(id, audiblePcm(500))
+    await manager.stop(id)
+    assert.ok(await waitFor(async () => (await manager.getState(id)).status === 'recorded', 5000))
+    const state = await manager.getState(id)
+    assert.equal(state.needsTranscribe, true)
+    assert.equal(state.engine, 'local')
+    const saved = await store.getRecording(id)
+    assert.equal(saved.status, 'recorded')
+    assert.equal(saved.needsTranscribe, true)
+    assert.equal(saved.engine, 'local')
+  } finally {
+    manager.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('auto engine falls back to local transcription when the remote service is unreachable', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-auto-live-'))
+  const store = new NoteStore(dir)
+  await store.ensureReady()
+  const port = await closedPort()
+  await store.updateSettings({ engine: 'auto', protocol: '2pass', url: `ws://127.0.0.1:${port}/`, tlsInsecure: true })
+  const stub = localStub('本地兜底。')
+  const manager = new AsrManager(store, {
+    localSpeech: stub.engine,
+    retryDelayMs: 40,
+    stopConnectTimeoutMs: 300,
+    finalizeTimeoutMs: 500
+  })
+  try {
+    const started = await manager.startRecording({ title: '自动降级' })
+    const id = started.id
+    await manager.appendAudio(id, audiblePcm(700))
+    await manager.appendAudio(id, silentPcm(700))
+    assert.ok(await waitFor(async () => {
+      const state = await manager.getState(id)
+      return state.engine === 'local' && /本地兜底/.test(state.transcript)
+    }, 6000), '远程连接失败后应自动改用本地离线转写')
+    const state = await manager.getState(id)
+    assert.match(state.fallbackReason, /本地离线转写/)
+    assert.ok(stub.calls.length >= 1)
+    await manager.stop(id)
+    assert.ok(await waitFor(async () => (await manager.getState(id)).status === 'done', 5000))
+    const saved = await store.getRecording(id)
+    assert.equal(saved.engine, 'local')
+    assert.match(saved.fallbackReason, /本地离线转写/)
+    assert.match(saved.transcript, /本地兜底/)
+  } finally {
+    manager.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('auto engine falls back to local transcription when remote backfill cannot connect', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-auto-backfill-'))
+  const store = new NoteStore(dir)
+  await store.ensureReady()
+  const port = await closedPort()
+  await store.updateSettings({ engine: 'auto', protocol: 'nano', url: `ws://127.0.0.1:${port}/`, tlsInsecure: true })
+  const { recording } = await store.createRecording({ title: '自动降级补转写' })
+  const frames = Array.from({ length: 10 }, (_, i) => audibleFrame(3200, i + 1))
+  await fs.writeFile(store.pcmPath(recording.id), Buffer.concat(frames))
+  await store.updateRecording(recording.id, { status: 'recorded', needsTranscribe: true, hasAudio: true, durationMs: 1000 })
+  const stub = localStub('本地补转写。')
+  const manager = new AsrManager(store, {
+    localSpeech: stub.engine,
+    retryDelayMs: 40,
+    stopConnectTimeoutMs: 300,
+    finalizeTimeoutMs: 500
+  })
+  try {
+    await manager.transcribe(recording.id)
+    assert.ok(await waitFor(async () => (await manager.getState(recording.id)).status === 'done', 6000), '远程不可达时补转写应自动改用本地')
+    const state = await manager.getState(recording.id)
+    assert.equal(state.engine, 'local')
+    assert.match(state.fallbackReason, /本地离线转写/)
+    assert.match(state.transcript, /本地补转写/)
+    assert.equal(state.needsTranscribe, false)
+  } finally {
+    manager.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('remote backfill skips silent stretches when voice activity detection is enabled', async () => {
+  const received = []
+  const env = await setup('nano', (socket) => {
+    let buffer = Buffer.alloc(0)
+    let index = 0
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        if (data.toString() === 'STOP') socket.send(JSON.stringify({ sentences: [], partial: '', is_final: true }))
+        return
+      }
+      buffer = Buffer.concat([buffer, data])
+      while (buffer.length >= 3200) {
+        const frame = buffer.subarray(0, 3200)
+        buffer = buffer.subarray(3200)
+        const marker = frame.readUInt32LE(0)
+        received.push(marker)
+        if (marker) {
+          socket.send(JSON.stringify({
+            sentences: [{ text: `内容${marker}。`, start: index * 100, end: index * 100 + 100, spk: 0 }],
+            partial: '',
+            is_final: false
+          }))
+        }
+        index += 1
+      }
+    })
+  })
+  try {
+    const { recording } = await env.store.createRecording({ title: '静音跳过', protocol: 'nano' })
+    const totalFrames = 68
+    const audibleAt = new Map([[0, 1], [21, 2], [42, 3], [63, 4]])
+    const frames = []
+    for (let i = 0; i < totalFrames; i++) {
+      frames.push(audibleAt.has(i) ? audibleFrame(3200, audibleAt.get(i)) : Buffer.alloc(3200))
+    }
+    await fs.writeFile(env.store.pcmPath(recording.id), Buffer.concat(frames))
+    await env.store.updateRecording(recording.id, { status: 'recorded', needsTranscribe: true, hasAudio: true, durationMs: totalFrames * 100 })
+    await env.manager.transcribe(recording.id)
+    assert.ok(await waitFor(async () => (await env.manager.getState(recording.id)).status === 'done', 6000), '跳静音后补转写应完成')
+    const state = await env.manager.getState(recording.id)
+    assert.equal(state.transcript, '发言人1：内容1。\n发言人1：内容2。\n发言人1：内容3。\n发言人1：内容4。')
+    assert.ok(received.length < 40, `应跳过大部分静音帧，只发送 ${received.length}/${totalFrames} 帧`)
+    assert.deepEqual(received.filter((marker) => marker > 0), [1, 2, 3, 4])
+    assert.ok(received.filter((marker) => marker === 0).length < 50, '应跳过静音帧')
+  } finally {
+    await cleanup(env)
+  }
+})
+
+test('remote backfill sends the whole recording when voice activity detection is disabled', async () => {
+  const received = []
+  const env = await setup('nano', (socket) => {
+    let buffer = Buffer.alloc(0)
+    let index = 0
+    socket.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        if (data.toString() === 'STOP') socket.send(JSON.stringify({ sentences: [], partial: '', is_final: true }))
+        return
+      }
+      buffer = Buffer.concat([buffer, data])
+      while (buffer.length >= 3200) {
+        const frame = buffer.subarray(0, 3200)
+        buffer = buffer.subarray(3200)
+        const marker = frame.readUInt32LE(0)
+        received.push(marker)
+        if (marker) {
+          socket.send(JSON.stringify({
+            sentences: [{ text: `内容${marker}。`, start: (index - 1) * 100, end: index * 100, spk: 0 }],
+            partial: '',
+            is_final: false
+          }))
+        }
+        index += 1
+      }
+    })
+  })
+  try {
+    await env.store.updateSettings({ vad: false })
+    const { recording } = await env.store.createRecording({ title: '关闭跳静音', protocol: 'nano' })
+    const frames = [
+      audibleFrame(3200, 1), audibleFrame(3200, 2),
+      Buffer.alloc(3200), Buffer.alloc(3200), Buffer.alloc(3200), Buffer.alloc(3200), Buffer.alloc(3200),
+      audibleFrame(3200, 3), audibleFrame(3200, 4)
+    ]
+    await fs.writeFile(env.store.pcmPath(recording.id), Buffer.concat(frames))
+    await env.store.updateRecording(recording.id, { status: 'recorded', needsTranscribe: true, hasAudio: true, durationMs: frames.length * 100 })
+    await env.manager.transcribe(recording.id)
+    assert.ok(await waitFor(async () => (await env.manager.getState(recording.id)).status === 'done', 6000))
+    assert.equal(received.length, frames.length, '关闭人声检测后应发送全部音频帧')
+    const state = await env.manager.getState(recording.id)
+    assert.equal(state.transcript, '发言人1：内容1。\n发言人1：内容2。\n发言人1：内容3。\n发言人1：内容4。')
   } finally {
     await cleanup(env)
   }

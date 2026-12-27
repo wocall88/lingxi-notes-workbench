@@ -300,3 +300,70 @@ test('legacy single-line 2pass transcripts gain readable line breaks when loaded
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
+
+test('transcription engine and voice activity settings persist with automatic fallback defaults', async () => {
+  const { dir, store } = await tempStore()
+  try {
+    let bundle = await store.getBundle()
+    assert.equal(bundle.settings.engine, 'auto')
+    assert.equal(bundle.settings.vad, true)
+    assert.equal((await store.getAsrSettings()).engine, 'auto')
+    await store.updateSettings({ engine: 'local', vad: false })
+    bundle = await store.getBundle()
+    assert.equal(bundle.settings.engine, 'local')
+    assert.equal(bundle.settings.vad, false)
+    let effective = await store.getAsrSettings()
+    assert.equal(effective.engine, 'local')
+    assert.equal(effective.vad, false)
+    await store.updateSettings({ engine: 'remote' })
+    effective = await store.getAsrSettings()
+    assert.equal(effective.engine, 'remote')
+    assert.equal(effective.vad, false, 'omitting vad keeps the saved value')
+    await store.updateSettings({ engine: 'bogus' })
+    assert.equal((await store.getAsrSettings()).engine, 'remote', 'unknown engine values are ignored')
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+  // Older settings without engine/vad fall back to automatic mode with VAD on.
+  const legacyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-legacy-engine-'))
+  try {
+    await fs.writeFile(path.join(legacyDir, 'settings.json'), JSON.stringify({ asr: { protocol: 'nano', url: 'wss://old.example/' } }))
+    const legacy = new NoteStore(legacyDir)
+    await legacy.ensureReady()
+    const effective = await legacy.getAsrSettings()
+    assert.equal(effective.engine, 'auto')
+    assert.equal(effective.vad, true)
+  } finally {
+    await fs.rm(legacyDir, { recursive: true, force: true })
+  }
+})
+
+test('recording engine and fallback notice are stored, with legacy recordings defaulting to remote', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-rec-engine-'))
+  try {
+    const store = new NoteStore(dir)
+    await store.ensureReady()
+    const { recording } = await store.createRecording({ title: '本地录音', engine: 'local' })
+    assert.equal(recording.engine, 'local')
+    await store.updateRecording(recording.id, { fallbackReason: '远程不可用，已改用本地' })
+    let saved = await store.getRecording(recording.id)
+    assert.equal(saved.fallbackReason, '远程不可用，已改用本地')
+    await store.updateRecording(recording.id, { engine: 'remote' })
+    saved = await store.getRecording(recording.id)
+    assert.equal(saved.engine, 'remote')
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+  const legacyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lingxi-legacy-rec-engine-'))
+  try {
+    const base = { title: '旧录音', createdAt: '2026-01-01T00:00:00.000Z', durationMs: 0, transcript: '', minutes: '', partial: '', status: 'done', needsTranscribe: false, error: '', protocol: '2pass', hasAudio: false, transcribeOffset: 0 }
+    await fs.writeFile(path.join(legacyDir, 'data.json'), JSON.stringify({ version: 1, categories: [], notes: [], recordings: [{ ...base, id: 'rec_legacy' }] }))
+    const legacy = new NoteStore(legacyDir)
+    await legacy.ensureReady()
+    const rec = await legacy.getRecording('rec_legacy')
+    assert.equal(rec.engine, 'remote')
+    assert.equal(rec.fallbackReason, '')
+  } finally {
+    await fs.rm(legacyDir, { recursive: true, force: true })
+  }
+})

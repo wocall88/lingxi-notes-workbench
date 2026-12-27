@@ -16,6 +16,7 @@ const newId = (prefix) => `${prefix}_${randomUUID().replace(/-/g, '')}`
 export function defaultAsrSettings() {
   return {
     protocol: '2pass',
+    engine: 'auto',
     services: {
       nano: { ...DEFAULT_ASR_SERVICES.nano },
       '2pass': { ...DEFAULT_ASR_SERVICES['2pass'] }
@@ -24,6 +25,7 @@ export function defaultAsrSettings() {
     spkThreshold: 0.55,
     maxSpeakers: 8,
     punc: true,
+    vad: true,
     hotwords: ''
   }
 }
@@ -32,6 +34,8 @@ function normalizeAsrSettings(raw = {}) {
   const base = defaultAsrSettings()
   const merged = { ...base, ...(raw || {}) }
   merged.protocol = raw?.protocol === 'nano' ? 'nano' : '2pass'
+  merged.engine = ['remote', 'local', 'auto'].includes(raw?.engine) ? raw.engine : base.engine
+  merged.vad = raw?.vad !== false
   merged.services = {
     nano: { ...base.services.nano, ...(raw?.services?.nano || {}) },
     '2pass': { ...base.services['2pass'], ...(raw?.services?.['2pass'] || {}) }
@@ -111,6 +115,11 @@ export class NoteStore {
         let changed = false
         for (const rec of this.data.recordings) {
           if (typeof rec.minutes !== 'string') rec.minutes = ''
+          if (rec.engine !== 'local' && rec.engine !== 'remote') {
+            rec.engine = 'remote'
+            changed = true
+          }
+          if (typeof rec.fallbackReason !== 'string') rec.fallbackReason = ''
           // Older 2pass transcripts were stored as one continuous line; add
           // readable line breaks without changing the recognized text.
           if (rec.protocol === '2pass' && typeof rec.transcript === 'string' && rec.transcript && !rec.transcript.includes('\n')) {
@@ -217,6 +226,8 @@ export class NoteStore {
       const current = this.settings.asr
       const next = { ...current }
       if (patch.protocol === 'nano' || patch.protocol === '2pass') next.protocol = patch.protocol
+      if (patch.engine === 'remote' || patch.engine === 'local' || patch.engine === 'auto') next.engine = patch.engine
+      if (typeof patch.vad === 'boolean') next.vad = patch.vad
       if (typeof patch.language === 'string' && patch.language.trim()) next.language = asString(patch.language.trim(), 20)
       if (patch.spkThreshold !== undefined) next.spkThreshold = asNumber(patch.spkThreshold, current.spkThreshold, 0, 1)
       if (patch.maxSpeakers !== undefined) next.maxSpeakers = Math.round(asNumber(patch.maxSpeakers, current.maxSpeakers, 1, 32))
@@ -374,6 +385,8 @@ export class NoteStore {
         needsTranscribe: false,
         error: '',
         protocol: input.protocol === '2pass' ? '2pass' : 'nano',
+        engine: input.engine === 'local' ? 'local' : 'remote',
+        fallbackReason: '',
         hasAudio: false,
         transcribeOffset: 0
       }
@@ -392,6 +405,8 @@ export class NoteStore {
       for (const key of ['status', 'partial', 'error', 'protocol']) {
         if (typeof patch[key] === 'string') rec[key] = patch[key]
       }
+      if (patch.engine === 'local' || patch.engine === 'remote') rec.engine = patch.engine
+      if (typeof patch.fallbackReason === 'string') rec.fallbackReason = asString(patch.fallbackReason, 500)
       if (typeof patch.transcript === 'string') rec.transcript = asString(patch.transcript, 2_000_000)
       if (typeof patch.minutes === 'string') rec.minutes = asString(patch.minutes, 2_000_000)
       if (typeof patch.title === 'string' && patch.title.trim()) rec.title = asString(patch.title.trim(), 200)

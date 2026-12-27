@@ -121,3 +121,76 @@ test('model apply route surfaces failures and validates input', async () => {
     await fs.rm(missing.dir, { recursive: true, force: true })
   }
 })
+
+test('local speech status route reports the host voice-input provider', async () => {
+  const { service, calls } = {
+    service: {
+      snapshot: () => ({
+        providers: [{
+          id: 'sensevoice-local',
+          name: 'SenseVoiceSmall',
+          location: 'host-local',
+          languages: ['auto', 'zh', 'en'],
+          preparation: { phase: 'ready' }
+        }]
+      }),
+      prepare: (id) => { calls.prepare.push(id) },
+      resolve: () => { throw new Error('not used') },
+      transcribe: async () => { throw new Error('not used') }
+    },
+    calls: { prepare: [] }
+  }
+  const { dir, call } = await setup({ speechToText: service })
+  try {
+    const status = await call('/local-speech/status')
+    assert.equal(status.status, 200)
+    assert.equal(status.data.local.available, true)
+    assert.equal(status.data.local.ready, true)
+    assert.equal(status.data.local.providerId, 'sensevoice-local')
+    assert.equal(status.data.local.label, 'SenseVoiceSmall')
+    const prepared = await call('/local-speech/prepare', 'POST')
+    assert.equal(prepared.status, 200)
+    assert.equal(prepared.data.ok, true)
+    assert.deepEqual(calls.prepare, ['sensevoice-local'])
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('local speech routes explain a missing voice-input service', async () => {
+  const { dir, call } = await setup({})
+  try {
+    const status = await call('/local-speech/status')
+    assert.equal(status.status, 200)
+    assert.equal(status.data.local.available, false)
+    assert.equal(status.data.local.serviceAvailable, false)
+    assert.match(status.data.local.reason, /语音输入/)
+    const prepared = await call('/local-speech/prepare', 'POST')
+    assert.equal(prepared.status, 200)
+    assert.equal(prepared.data.ok, false)
+    assert.match(prepared.data.error, /语音输入/)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('local speech prepare enables the voice-input bundle through the plugin manager when needed', async () => {
+  const enabled = []
+  const { dir, call } = await setup({
+    pluginManager: {
+      setBundleEnabled: async (bundle, value) => {
+        enabled.push([bundle, value])
+        return { application: 'restart-required' }
+      }
+    }
+  })
+  try {
+    const res = await call('/local-speech/prepare', 'POST')
+    assert.equal(res.status, 200)
+    assert.equal(res.data.ok, true)
+    assert.equal(res.data.local.restartRequired, true)
+    assert.deepEqual(enabled, [['@deepseek-ai/dsh-experimental-voice-input-bundle', true]])
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})

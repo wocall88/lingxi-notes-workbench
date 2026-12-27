@@ -1,6 +1,7 @@
 import Schema from '@deepseek-ai/schemastery'
 import { NoteStore } from './store.js'
 import { AsrManager } from './asr.js'
+import { LocalSpeechEngine } from './local-speech.js'
 import { registerRoutes } from './api.js'
 import { createTools } from './tools.js'
 
@@ -12,10 +13,23 @@ export const Config = Schema.object({
 
 export function apply(ctx, config) {
   const store = new NoteStore(config.root)
-  const asr = new AsrManager(store)
+  // The speech-to-text service comes from BISHENG's optional "语音输入" bundle;
+  // read it lazily so the notes workbench loads even when that bundle is off.
+  const optional = (name) => {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get(name) : ctx[name]
+    } catch {
+      return undefined
+    }
+  }
+  const localSpeech = new LocalSpeechEngine({
+    getService: () => optional('speechToText'),
+    getPluginManager: () => optional('pluginManager')
+  })
+  const asr = new AsrManager(store, { localSpeech })
   const context = { noteId: '', recordingId: '' }
 
-  registerRoutes(ctx, store, asr, context)
+  registerRoutes(ctx, store, asr, context, localSpeech)
   for (const definition of createTools(store, context)) {
     ctx.tools.register(definition)
   }

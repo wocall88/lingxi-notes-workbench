@@ -1,3 +1,5 @@
+import { LocalSpeechEngine } from './local-speech.js'
+
 const BASE = '/api/lingxi-notes'
 
 class RouteError extends Error {
@@ -147,7 +149,7 @@ async function listHostModels(ctx) {
   }
 }
 
-export function registerRoutes(ctx, store, asr, context) {
+export function registerRoutes(ctx, store, asr, context, localSpeech) {
   const routes = new Map()
 
   function route(path, method, handler) {
@@ -195,6 +197,49 @@ export function registerRoutes(ctx, store, asr, context) {
   route('/settings', 'POST', async (request) => {
     const body = await readJson(request)
     return jsonResponse({ settings: await store.updateSettings(body.asr || body) })
+  })
+
+  const resolveLocalSpeech = () => {
+    if (localSpeech && typeof localSpeech.snapshot === 'function') return localSpeech
+    return new LocalSpeechEngine({
+      getService: () => safeGet(ctx, 'speechToText'),
+      getPluginManager: () => safeGet(ctx, 'pluginManager')
+    })
+  }
+
+  route('/local-speech/status', 'GET', async () => {
+    try {
+      return jsonResponse({ local: resolveLocalSpeech().snapshot() })
+    } catch (error) {
+      return jsonResponse({
+        local: {
+          available: false,
+          ready: false,
+          serviceAvailable: false,
+          providerId: '',
+          label: '本地离线转写',
+          model: '',
+          phase: 'failed',
+          busy: false,
+          reason: error instanceof Error ? error.message : String(error),
+          providers: []
+        }
+      })
+    }
+  })
+
+  route('/local-speech/prepare', 'POST', async () => {
+    const engine = resolveLocalSpeech()
+    try {
+      const local = await engine.prepare()
+      return jsonResponse({ ok: true, local })
+    } catch (error) {
+      return jsonResponse({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+        local: engine.snapshot()
+      })
+    }
   })
 
   route('/settings/ai', 'POST', async (request) => {
