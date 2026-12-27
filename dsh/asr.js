@@ -1231,8 +1231,8 @@ export class AsrManager {
         frameMs: Math.max(10, Math.round(frameBytes / BYTES_PER_MS)),
         prerollMs: 240,
         hangoverMs: 420,
-        speechThreshold: 0.003,
-        silenceThreshold: 0.0015
+        speechThreshold: 0.002,
+        silenceThreshold: 0.001
       })
     }
     const gate = session.skipSilence ? session.silenceGate : null

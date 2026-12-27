@@ -69,8 +69,8 @@ export function pcmAudible(pcm, threshold = 0.001) {
 const SEGMENTER_DEFAULTS = {
   sampleRate: 16000,
   frameMs: 30,
-  speechThreshold: 0.004,
-  silenceThreshold: 0.002,
+  speechThreshold: 0.003,
+  silenceThreshold: 0.0015,
   minSpeechMs: 200,
   minSilenceMs: 420,
   onsetPaddingMs: 240,
@@ -250,8 +250,8 @@ export class SpeechSegmenter {
 const GATE_DEFAULTS = {
   prerollMs: 240,
   hangoverMs: 420,
-  speechThreshold: 0.003,
-  silenceThreshold: 0.0015
+  speechThreshold: 0.002,
+  silenceThreshold: 0.001
 }
 
 /**

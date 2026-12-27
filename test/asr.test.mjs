@@ -196,6 +196,8 @@ test('unreachable ASR keeps the recording locally and marks it for later transcr
     assert.equal(stat.size, 3200)
   } finally {
     manager.dispose()
+    // Let an in-flight persist write settle before removing the temp directory.
+    await new Promise((resolve) => setTimeout(resolve, 120))
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
